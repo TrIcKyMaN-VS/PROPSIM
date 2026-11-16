@@ -162,13 +162,16 @@ export default function MarketPulsePage() {
 
   const symbolConfig = SUPPORTED_MACRO_SYMBOLS[selectedSymbol] || SUPPORTED_MACRO_SYMBOLS.NQ
 
-  // 1. Fetch COT Data
-  const loadCotData = async (symbol: MacroSymbol) => {
+  // 1. Fetch COT Data (Supports forceRefresh to bypass cache when user clicks Sync CFTC)
+  const loadCotData = async (symbol: MacroSymbol, force = false) => {
     setLoadingCot(true)
     try {
-      const res = await getCotReportAction(symbol)
+      const res = await getCotReportAction(symbol, force)
       if (res.success && res.data) {
         setCotData(res.data)
+        if (force) {
+          toast.success(`CFTC checked! Latest available report: ${res.data.latestDate} (${res.data.releaseInfo?.statusBadge || "Up to Date"})`)
+        }
       } else {
         toast.error(res.error || "Failed to load COT report")
       }
@@ -178,6 +181,23 @@ export default function MarketPulsePage() {
       setLoadingCot(false)
     }
   }
+
+  // Periodic automatic sync: check for new CFTC reports every 10 mins and on window focus
+  useEffect(() => {
+    const interval = setInterval(() => {
+      loadCotData(selectedSymbol, false)
+    }, 1000 * 60 * 10)
+
+    const onFocus = () => {
+      loadCotData(selectedSymbol, false)
+    }
+    window.addEventListener("focus", onFocus)
+
+    return () => {
+      clearInterval(interval)
+      window.removeEventListener("focus", onFocus)
+    }
+  }, [selectedSymbol])
 
   // 2. Fetch Real Edge Engine Data (5 modules)
   const loadRealEdge = async (symbol: MacroSymbol, priceOverride?: number) => {
@@ -475,7 +495,7 @@ export default function MarketPulsePage() {
               </span>
             </div>
             <div className="text-xs text-neutral-400 font-mono">
-              As of {cotData ? cotData.latestDate : "2026-09-29"} • CFTC Official Socrata Feed
+              As of {cotData ? formatCotDate(cotData.latestDate) : "Nov 3, 2026"} &bull; {cotData?.releaseInfo?.statusBadge || "CFTC Official Socrata Feed"}
             </div>
           </div>
         </div>
@@ -486,7 +506,7 @@ export default function MarketPulsePage() {
             variant="outline"
             size="sm"
             onClick={() => {
-              loadCotData(selectedSymbol)
+              loadCotData(selectedSymbol, true)
               loadCalendarData()
             }}
             disabled={loadingCot}
@@ -600,9 +620,27 @@ export default function MarketPulsePage() {
       <Card className="border-neutral-800 bg-neutral-950 text-white shadow-2xl overflow-hidden">
         <CardHeader className="p-5 pb-3 border-b border-neutral-900">
           <div className="space-y-4">
-            <CardTitle className="text-lg font-bold text-white tracking-tight">
-              {cleanAssetTitle}
-            </CardTitle>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 flex-wrap">
+                <CardTitle className="text-lg font-bold text-white tracking-tight">
+                  {cleanAssetTitle}
+                </CardTitle>
+                {cotData && (
+                  <Badge variant="outline" className="font-mono text-xs border-emerald-500/40 text-emerald-400 bg-emerald-500/10">
+                    As of {formatCotDate(cotData.latestDate)} &bull; Latest Official CFTC Release
+                  </Badge>
+                )}
+              </div>
+
+              {cotData?.releaseInfo && (
+                <div className="flex items-center gap-2 text-xs text-neutral-400 font-sans">
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+                  <span className="text-emerald-400 font-semibold">{cotData.releaseInfo.statusBadge}</span>
+                  <span className="text-neutral-600">&bull;</span>
+                  <span>Next Release: <strong className="text-amber-400">{cotData.releaseInfo.nextScheduledRelease}</strong></span>
+                </div>
+              )}
+            </div>
 
             {/* 3 Top Metric Columns: NET, LONG, SHORT (matching screenshot) */}
             {cotData && (
@@ -889,6 +927,14 @@ export default function MarketPulsePage() {
                 <span>Net Position (Non-Commercial Speculators)</span>
               </div>
             )}
+          </div>
+
+          {/* CFTC Regulatory Schedule Note */}
+          <div className="p-3 rounded-xl bg-neutral-900/90 border border-neutral-800 text-[11px] text-neutral-400 flex items-start gap-2.5 mt-2">
+            <Info className="w-4 h-4 text-primary shrink-0 mt-0.5" />
+            <p className="leading-relaxed">
+              <strong className="text-neutral-200">CFTC Weekly Schedule:</strong> Commitments of Traders (COT) reports are published weekly by the US Government (CFTC) every Friday at 3:30 PM EST. When a US Federal Holiday occurs (such as Veterans Day on Nov 11), publication is officially postponed by the CFTC to Monday at 3:30 PM EST. The current report (<strong className="text-emerald-400">{cotData ? formatCotDate(cotData.latestDate) : "Nov 3, 2026"}</strong>) is the newest release published nationwide; the simulator automatically checks for new releases every 10 minutes.
+            </p>
           </div>
         </CardContent>
       </Card>

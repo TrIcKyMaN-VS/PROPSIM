@@ -110,6 +110,14 @@ export interface CotDataPoint {
   cotIndex: number // 0 - 100 oscillator
 }
 
+export interface CotReleaseInfo {
+  latestOfficialDate: string
+  nextScheduledRelease: string
+  isUpToDate: boolean
+  scheduleNote: string
+  statusBadge: string
+}
+
 export interface CotReportSummary {
   symbol: MacroSymbol
   symbolName: string
@@ -134,6 +142,7 @@ export interface CotReportSummary {
     label: string
     isBullish: boolean
   }
+  releaseInfo?: CotReleaseInfo
 }
 
 export interface EconomicEvent {

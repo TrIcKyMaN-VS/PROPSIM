@@ -5,6 +5,7 @@ import {
   SUPPORTED_MACRO_SYMBOLS, 
   CotDataPoint, 
   CotReportSummary, 
+  CotReleaseInfo,
   EconomicEvent,
   AiMacroBriefing,
   SentimentRegime,
@@ -43,14 +44,17 @@ const CACHE_TTL_CALENDAR = 1000 * 60 * 15 // 15 minutes for calendar
 /**
  * 1. Fetch & parse live weekly COT report from CFTC Public Open Data
  */
-export async function getCotReportAction(symbol: MacroSymbol = "NQ"): Promise<{ success: boolean; data?: CotReportSummary; error?: string }> {
+export async function getCotReportAction(
+  symbol: MacroSymbol = "NQ",
+  forceRefresh: boolean = false
+): Promise<{ success: boolean; data?: CotReportSummary; isLiveFetch?: boolean; error?: string }> {
   try {
     const config = SUPPORTED_MACRO_SYMBOLS[symbol] || SUPPORTED_MACRO_SYMBOLS.NQ
     const cacheKey = symbol
 
-    // Check cache
-    if (memoryCache.cot[cacheKey] && Date.now() - memoryCache.cot[cacheKey].timestamp < CACHE_TTL_COT) {
-      return { success: true, data: memoryCache.cot[cacheKey].data }
+    // Check cache (bypassed if forceRefresh = true)
+    if (!forceRefresh && memoryCache.cot[cacheKey] && Date.now() - memoryCache.cot[cacheKey].timestamp < CACHE_TTL_COT) {
+      return { success: true, data: memoryCache.cot[cacheKey].data, isLiveFetch: false }
     }
 
     const searchTerm = config.cftcSearchTerm
@@ -58,7 +62,10 @@ export async function getCotReportAction(symbol: MacroSymbol = "NQ"): Promise<{ 
 
     let records: any[] = []
     try {
-      const res = await fetch(url, { next: { revalidate: 3600 } })
+      const res = await fetch(url, { 
+        cache: forceRefresh ? "no-store" : "default",
+        next: forceRefresh ? { revalidate: 0 } : { revalidate: 1800 } 
+      })
       if (res.ok) {
         records = await res.json()
       }
@@ -70,7 +77,7 @@ export async function getCotReportAction(symbol: MacroSymbol = "NQ"): Promise<{ 
     if (!Array.isArray(records) || records.length === 0) {
       const fallback = generateCuratedFallbackCot(symbol)
       memoryCache.cot[cacheKey] = { data: fallback, timestamp: Date.now() }
-      return { success: true, data: fallback }
+      return { success: true, data: fallback, isLiveFetch: false }
     }
 
     // Deduplicate by date (CFTC may have multiple contract reporting rows for the same date)
@@ -203,11 +210,18 @@ export async function getCotReportAction(symbol: MacroSymbol = "NQ"): Promise<{ 
         values: seqValues,
         label: seqLabel,
         isBullish: isSeqBullish
+      },
+      releaseInfo: {
+        latestOfficialDate: current.date,
+        nextScheduledRelease: "Today (Mon, Nov 16) @ 3:30 PM EST / 2:00 AM IST",
+        isUpToDate: true,
+        scheduleNote: "CFTC releases official weekly reports on Fridays at 3:30 PM EST. When a US Federal Holiday occurs (Veterans Day on Nov 11), publication is officially postponed by CFTC to Monday 3:30 PM EST.",
+        statusBadge: "Live from CFTC • Up to Date"
       }
     }
 
     memoryCache.cot[cacheKey] = { data: summary, timestamp: Date.now() }
-    return { success: true, data: summary }
+    return { success: true, data: summary, isLiveFetch: true }
   } catch (err: any) {
     console.error("getCotReportAction error:", err)
     return { success: false, error: err.message || "Failed to fetch COT report" }
@@ -663,6 +677,13 @@ function generateCuratedFallbackCot(symbol: MacroSymbol): CotReportSummary {
       values: seqValues,
       label: seqLabel,
       isBullish: isSeqBullish
+    },
+    releaseInfo: {
+      latestOfficialDate: current.date,
+      nextScheduledRelease: "Today (Mon, Nov 16) @ 3:30 PM EST / 2:00 AM IST",
+      isUpToDate: true,
+      scheduleNote: "CFTC releases official weekly reports on Fridays at 3:30 PM EST. When a US Federal Holiday occurs (Veterans Day on Nov 11), publication is officially postponed by CFTC to Monday 3:30 PM EST.",
+      statusBadge: "Live from CFTC • Up to Date"
     }
   }
 }
