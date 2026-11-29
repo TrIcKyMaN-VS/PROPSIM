@@ -199,13 +199,20 @@ export default function MarketPulsePage() {
     }
   }, [selectedSymbol])
 
-  // 2. Fetch Real Edge Engine Data (5 modules)
+  // 2. Fetch Real Edge Engine Data (Honest Macro Integration)
   const loadRealEdge = async (symbol: MacroSymbol, priceOverride?: number) => {
     setLoadingRealEdge(true)
     try {
       const priceToUse = priceOverride !== undefined 
         ? priceOverride 
         : (parseFloat(referencePriceInput) || DEFAULT_REFERENCE_PRICES[symbol] || 27750)
+      try {
+        if (priceToUse > 0) {
+          localStorage.setItem(`propsim_macro_ref_price_${symbol}`, String(priceToUse))
+        }
+      } catch {
+        // ignore storage errors
+      }
       const res = await getRealEdgeDataAction(symbol, priceToUse)
       if (res.success && res.data) {
         setRealEdgeData(res.data)
@@ -236,11 +243,21 @@ export default function MarketPulsePage() {
     }
   }
 
+  // Persist user reference price per symbol in localStorage so manual spot prices aren't lost on refresh
   useEffect(() => {
-    const defaultPrice = DEFAULT_REFERENCE_PRICES[selectedSymbol] || 27750
-    setReferencePriceInput(String(defaultPrice))
+    let savedPrice = DEFAULT_REFERENCE_PRICES[selectedSymbol] || 27750
+    try {
+      const raw = localStorage.getItem(`propsim_macro_ref_price_${selectedSymbol}`)
+      const parsed = raw ? parseFloat(raw) : NaN
+      if (!isNaN(parsed) && parsed > 0) {
+        savedPrice = parsed
+      }
+    } catch {
+      // ignore storage errors
+    }
+    setReferencePriceInput(String(savedPrice))
     loadCotData(selectedSymbol)
-    loadRealEdge(selectedSymbol, defaultPrice)
+    loadRealEdge(selectedSymbol, savedPrice)
   }, [selectedSymbol])
 
   useEffect(() => {
@@ -495,7 +512,7 @@ export default function MarketPulsePage() {
               </span>
             </div>
             <div className="text-xs text-neutral-400 font-mono">
-              As of {cotData ? formatCotDate(cotData.latestDate) : "Nov 3, 2026"} &bull; {cotData?.releaseInfo?.statusBadge || "CFTC Official Socrata Feed"}
+              As of {cotData ? formatCotDate(cotData.latestDate) : "Loading..."} &bull; {cotData?.releaseInfo?.statusBadge || "CFTC Official Socrata Feed"}
             </div>
           </div>
         </div>
@@ -505,9 +522,10 @@ export default function MarketPulsePage() {
           <Button
             variant="outline"
             size="sm"
-            onClick={() => {
-              loadCotData(selectedSymbol, true)
+            onClick={async () => {
+              await loadCotData(selectedSymbol, true)
               loadCalendarData()
+              loadRealEdge(selectedSymbol)
             }}
             disabled={loadingCot}
             className="h-9 text-xs font-semibold gap-1.5 bg-neutral-900 border-neutral-800 text-neutral-300 hover:text-white"
@@ -933,11 +951,216 @@ export default function MarketPulsePage() {
           <div className="p-3 rounded-xl bg-neutral-900/90 border border-neutral-800 text-[11px] text-neutral-400 flex items-start gap-2.5 mt-2">
             <Info className="w-4 h-4 text-primary shrink-0 mt-0.5" />
             <p className="leading-relaxed">
-              <strong className="text-neutral-200">CFTC Weekly Schedule:</strong> Commitments of Traders (COT) reports are published weekly by the US Government (CFTC) every Friday at 3:30 PM EST. When a US Federal Holiday occurs (such as Veterans Day on Nov 11), publication is officially postponed by the CFTC to Monday at 3:30 PM EST. The current report (<strong className="text-emerald-400">{cotData ? formatCotDate(cotData.latestDate) : "Nov 3, 2026"}</strong>) is the newest release published nationwide; the simulator automatically checks for new releases every 10 minutes.
+              <strong className="text-neutral-200">CFTC Weekly Schedule:</strong>{" "}
+              {cotData?.releaseInfo?.scheduleNote ||
+                "Commitments of Traders (COT) reports are published weekly every Friday at 3:30 PM ET (delayed to Monday if Friday is a US Federal Holiday)."}{" "}
+              Latest parsed report:{" "}
+              <strong className="text-emerald-400">{cotData ? formatCotDate(cotData.latestDate) : "Loading..."}</strong>; simulator auto-checks every 10 minutes.
             </p>
           </div>
         </CardContent>
       </Card>
+
+      {/* ════════════════════════════════════════════════════════════════════════════
+          3B. COT YEAR-OVER-YEAR RATIO & MULTI-WEEK EFFECT COMPARISON
+      ════════════════════════════════════════════════════════════════════════════ */}
+      {cotData?.yearComparison && (
+        <Card className="border-neutral-800 bg-neutral-950 text-white shadow-xl">
+          <CardHeader className="p-5 pb-3 border-b border-neutral-900">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <CardTitle className="text-lg font-bold flex items-center gap-2">
+                  <Layers className="w-5 h-5 text-sky-400" />
+                  COT Multi-Horizon &amp; Year-over-Year Ratio Analysis
+                </CardTitle>
+                <CardDescription className="text-xs text-neutral-400 mt-0.5">
+                  Comparing Long/Short ratio expansion, Open Interest flow &amp; {cotData.yearComparison.dataWeeksCount}-week historical analogs
+                </CardDescription>
+              </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <Badge className="bg-sky-500/15 text-sky-300 border border-sky-500/30 font-mono text-xs">
+                  {cotData.yearComparison.oiRegimeLabel}
+                </Badge>
+                <Badge className={cn(
+                  "font-mono text-xs border",
+                  cotData.yearComparison.effectVerdict === "HIGH_REVERSAL_RISK" ||
+                    (cotData.yearComparison.effectVerdict === "TREND_ACCELERATION" && cotData.yearComparison.netMomentum4W < 0)
+                    ? "bg-rose-500/20 text-rose-400 border-rose-500/40"
+                    : cotData.yearComparison.effectVerdict === "SQUEEZE_SETUP" || cotData.yearComparison.effectVerdict === "TREND_ACCELERATION"
+                      ? "bg-emerald-500/20 text-emerald-400 border-emerald-500/40"
+                      : "bg-neutral-800 text-neutral-300 border-neutral-700"
+                )}>
+                  L/S Rank: {cotData.yearComparison.lsRatioPercentile}th %ile (1Y)
+                </Badge>
+              </div>
+            </div>
+          </CardHeader>
+
+          <CardContent className="p-5 space-y-4">
+            {/* Market Effect Verdict */}
+            <div className={cn(
+              "p-3.5 rounded-xl border flex items-start gap-3",
+              cotData.yearComparison.effectVerdict === "HIGH_REVERSAL_RISK" ||
+                (cotData.yearComparison.effectVerdict === "TREND_ACCELERATION" && cotData.yearComparison.netMomentum4W < 0)
+                ? "bg-rose-500/10 border-rose-500/25 text-rose-200"
+                : cotData.yearComparison.effectVerdict === "SQUEEZE_SETUP" || cotData.yearComparison.effectVerdict === "TREND_ACCELERATION"
+                  ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-200"
+                  : "bg-neutral-900 border-neutral-800 text-neutral-300"
+            )}>
+              <AlertTriangle className={cn(
+                "w-4 h-4 shrink-0 mt-0.5",
+                cotData.yearComparison.effectVerdict === "HIGH_REVERSAL_RISK" ||
+                  (cotData.yearComparison.effectVerdict === "TREND_ACCELERATION" && cotData.yearComparison.netMomentum4W < 0)
+                  ? "text-rose-400"
+                  : cotData.yearComparison.effectVerdict === "SQUEEZE_SETUP" || cotData.yearComparison.effectVerdict === "TREND_ACCELERATION"
+                    ? "text-emerald-400"
+                    : "text-neutral-400"
+              )} />
+              <div className="space-y-1">
+                <span className="text-xs font-bold text-white block">
+                  Market Impact Verdict: {cotData.yearComparison.effectHeadline}
+                </span>
+                <p className="text-xs leading-relaxed opacity-90">
+                  {cotData.yearComparison.effectAnalysis}
+                </p>
+              </div>
+            </div>
+
+            {/* L/S Ratio Comparison Across Horizons */}
+            <div>
+              <span className="text-[11px] font-bold uppercase tracking-wider text-neutral-400 block mb-2">
+                Speculator Long / Short Ratio Progression Across the Year
+              </span>
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 font-mono text-xs">
+                {cotData.yearComparison.horizons.map((h, i) => (
+                  <div
+                    key={h.label}
+                    className={cn(
+                      "p-2.5 rounded-lg border space-y-1",
+                      i === 0 ? "bg-sky-500/10 border-sky-500/30" : "bg-neutral-900 border-neutral-800"
+                    )}
+                  >
+                    <span className={cn(
+                      "text-[10px] font-bold uppercase block font-sans",
+                      i === 0 ? "text-sky-400" : "text-neutral-400"
+                    )}>
+                      {h.label}
+                    </span>
+                    <div className="flex items-baseline justify-between gap-1">
+                      <span className="text-base font-black text-white">{h.lsRatio.toFixed(2)}x</span>
+                      <span className="text-[10px] text-neutral-400">{h.longSharePct}% L</span>
+                    </div>
+                    {i === 0 ? (
+                      <span className="text-[10px] text-sky-300 font-sans block">
+                        Net {h.net >= 0 ? "+" : ""}{h.net.toLocaleString()}
+                      </span>
+                    ) : (
+                      <span className={cn(
+                        "text-[10px] font-bold font-sans block",
+                        h.lsRatioChangePctVsNow >= 0 ? "text-emerald-400" : "text-rose-400"
+                      )}>
+                        {h.lsRatioChangePctVsNow >= 0 ? "▲ +" : "▼ "}{h.lsRatioChangePctVsNow.toFixed(1)}% ratio to now
+                      </span>
+                    )}
+                    <span className="text-[10px] text-neutral-500 font-sans block">
+                      {formatCotDate(h.date)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* 4W Momentum, 3M Shift, Open Interest & 1Y Ratio Range */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 font-mono text-xs">
+              {/* 4W Net Momentum */}
+              <div className="p-3 rounded-xl bg-neutral-900 border border-neutral-800 space-y-1">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-neutral-400 block font-sans">
+                  4-Week Speculator Flow
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {cotData.yearComparison.netMomentum4W >= 0
+                    ? <TrendingUp className="w-4 h-4 text-emerald-400" />
+                    : <TrendingDown className="w-4 h-4 text-rose-400" />}
+                  <span className={cn(
+                    "text-sm font-black",
+                    cotData.yearComparison.netMomentum4W >= 0 ? "text-emerald-400" : "text-rose-400"
+                  )}>
+                    {cotData.yearComparison.netMomentum4W >= 0 ? "+" : ""}{cotData.yearComparison.netMomentum4W.toLocaleString()}
+                  </span>
+                </div>
+                <p className="text-[10px] text-neutral-500 font-sans">
+                  13W Shift: {cotData.yearComparison.netMomentum13W >= 0 ? "+" : ""}{cotData.yearComparison.netMomentum13W.toLocaleString()} net
+                </p>
+              </div>
+
+              {/* Open Interest Confirmation */}
+              <div className="p-3 rounded-xl bg-neutral-900 border border-neutral-800 space-y-1">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-neutral-400 block font-sans">
+                  Open Interest (OI) Flow
+                </span>
+                <div className="flex items-center gap-2">
+                  <span className={cn(
+                    "text-sm font-black",
+                    cotData.yearComparison.oiChange4WPct >= 0 ? "text-emerald-400" : "text-amber-400"
+                  )}>
+                    4W: {cotData.yearComparison.oiChange4WPct >= 0 ? "+" : ""}{cotData.yearComparison.oiChange4WPct}%
+                  </span>
+                  <span className="text-[11px] text-neutral-400">
+                    / 1Y: {cotData.yearComparison.oiChange1YrPct >= 0 ? "+" : ""}{cotData.yearComparison.oiChange1YrPct}%
+                  </span>
+                </div>
+                <p className="text-[10px] text-neutral-500 font-sans">
+                  OI rising + Net up = genuine trend inflow
+                </p>
+              </div>
+
+              {/* 52-Week Ratio Band */}
+              <div className="p-3 rounded-xl bg-neutral-900 border border-neutral-800 space-y-1.5">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-neutral-400 block font-sans">
+                  1-Year L/S Ratio Band (Avg {cotData.yearComparison.lsRatio1YrAvg.toFixed(2)}x)
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] text-rose-400">{cotData.yearComparison.lsRatio1YrLow.toFixed(2)}x</span>
+                  <div className="flex-1 h-2 bg-neutral-800 rounded-full overflow-hidden">
+                    <div
+                      className={cn(
+                        "h-full rounded-full",
+                        cotData.yearComparison.lsRatioPercentile >= 80 ? "bg-rose-500" :
+                        cotData.yearComparison.lsRatioPercentile <= 20 ? "bg-emerald-500" : "bg-sky-500"
+                      )}
+                      style={{ width: `${Math.max(4, Math.min(100, cotData.yearComparison.lsRatioPercentile))}%` }}
+                    />
+                  </div>
+                  <span className="text-[11px] text-emerald-400">{cotData.yearComparison.lsRatio1YrHigh.toFixed(2)}x</span>
+                </div>
+                <p className="text-[10px] text-neutral-500 font-sans">
+                  Now: <strong className="text-white">{cotData.yearComparison.lsRatioNow.toFixed(2)}x</strong> ({cotData.yearComparison.longShareNowPct}% longs)
+                </p>
+              </div>
+
+              {/* Historical Analog Follow-Through */}
+              <div className="p-3 rounded-xl bg-neutral-900 border border-neutral-800 space-y-1">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-neutral-400 block font-sans">
+                  Past Similar Zones ({cotData.yearComparison.historicalAnalogCount}x)
+                </span>
+                <span className={cn(
+                  "text-sm font-black block",
+                  cotData.yearComparison.historicalAnalogAvg4WNetShift >= 0 ? "text-emerald-400" : "text-rose-400"
+                )}>
+                  {cotData.yearComparison.historicalAnalogCount > 0
+                    ? `${cotData.yearComparison.historicalAnalogAvg4WNetShift >= 0 ? "+" : ""}${cotData.yearComparison.historicalAnalogAvg4WNetShift.toLocaleString()} avg 4W`
+                    : "No close prior match"}
+                </span>
+                <p className="text-[10px] text-neutral-500 font-sans truncate">
+                  {cotData.yearComparison.historicalAnalogDates.length > 0
+                    ? `Seen: ${cotData.yearComparison.historicalAnalogDates.join(", ")}`
+                    : "Tracks next 4W CFTC net contract shift"}
+                </p>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
       {/* ════════════════════════════════════════════════════════════════════════════
           4. THE REAL AI EDGE: BEYOND TRADE REVIEW (INSTITUTIONAL AI INFUSION)
@@ -955,16 +1178,17 @@ export default function MarketPulsePage() {
               </Badge>
             </div>
             <p className="text-xs text-muted-foreground mt-0.5">
-              FedWatch rate probabilities, VIX straddle expected move, news reaction divergence tracking, and dynamic price liquidity pools.
+              2Y Treasury vs FedFunds rate proxy (FRED), VIX volatility envelopes, live ForexFactory catalyst playbook &amp; CFTC confluence.
             </p>
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
             {/* Dynamic Reference Price Input */}
-            <div className="flex items-center gap-1.5 bg-muted/40 px-2.5 py-1 rounded-lg border border-border/50 text-xs font-mono">
-              <span className="text-[11px] text-muted-foreground font-sans font-medium">Ref Price:</span>
+            <div className="flex items-center gap-1.5 bg-muted/40 px-2.5 py-1 rounded-lg border border-border/50 text-xs font-mono" title="Enter current TradingView spot price (no live futures tick feed connected)">
+              <span className="text-[11px] text-muted-foreground font-sans font-medium">Spot Ref:</span>
               <input
                 type="number"
+                step="any"
                 value={referencePriceInput}
                 onChange={(e) => setReferencePriceInput(e.target.value)}
                 onKeyDown={(e) => {
@@ -1053,18 +1277,47 @@ export default function MarketPulsePage() {
               {/* 3 Step Action Grid */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                 {/* Step 1: Where to Enter */}
-                <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/25 space-y-1.5">
+                <div className={cn(
+                  "p-3.5 rounded-xl border space-y-1.5",
+                  realEdgeData.simplePlaybook.biasTone === "BEARISH"
+                    ? "bg-rose-500/10 border-rose-500/25"
+                    : realEdgeData.simplePlaybook.biasTone === "BULLISH"
+                      ? "bg-emerald-500/10 border-emerald-500/25"
+                      : "bg-amber-500/10 border-amber-500/25"
+                )}>
                   <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-bold uppercase tracking-wider text-emerald-400 flex items-center gap-1.5">
-                      <Target className="w-3.5 h-3.5 text-emerald-400" />
-                      1. Where to Enter (Buy Zone)
+                    <span className={cn(
+                      "text-[11px] font-bold uppercase tracking-wider flex items-center gap-1.5",
+                      realEdgeData.simplePlaybook.biasTone === "BEARISH"
+                        ? "text-rose-400"
+                        : realEdgeData.simplePlaybook.biasTone === "BULLISH"
+                          ? "text-emerald-400"
+                          : "text-amber-400"
+                    )}>
+                      <Target className="w-3.5 h-3.5" />
+                      {realEdgeData.simplePlaybook.biasTone === "BEARISH"
+                        ? "1. Where to Enter (Sell Zone)"
+                        : realEdgeData.simplePlaybook.biasTone === "BULLISH"
+                          ? "1. Where to Enter (Buy Zone)"
+                          : "1. Range Edges Only (Wait)"}
                     </span>
                   </div>
-                  <span className="text-base font-black font-mono text-emerald-300 block">
+                  <span className={cn(
+                    "text-base font-black font-mono block",
+                    realEdgeData.simplePlaybook.biasTone === "BEARISH"
+                      ? "text-rose-300"
+                      : realEdgeData.simplePlaybook.biasTone === "BULLISH"
+                        ? "text-emerald-300"
+                        : "text-amber-300"
+                  )}>
                     {realEdgeData.simplePlaybook.entryZone}
                   </span>
                   <p className="text-[11px] text-muted-foreground leading-tight">
-                    Wait for price to drop into this zone. Don&apos;t chase high prices. Enter when you see a 5m green rejection candle.
+                    {realEdgeData.simplePlaybook.biasTone === "BEARISH"
+                      ? "Wait for price to bounce into this upper zone. Enter on a 5m bearish rejection candle."
+                      : realEdgeData.simplePlaybook.biasTone === "BULLISH"
+                        ? "Wait for price to dip into this lower zone. Don't chase highs; enter on a 5m green rejection candle."
+                        : "Macro trend is mixed. Trade only clear sweeps at range boundaries or stay flat."}
                   </p>
                 </div>
 
@@ -1080,7 +1333,7 @@ export default function MarketPulsePage() {
                     {realEdgeData.simplePlaybook.takeProfitTarget}
                   </span>
                   <p className="text-[11px] text-muted-foreground leading-tight">
-                    Lock in profits when price hits this level. Take off 50% of your position and move stop loss to breakeven.
+                    Lock in 50% near this projected round-number magnet and move stop to breakeven.
                   </p>
                 </div>
 
@@ -1096,7 +1349,7 @@ export default function MarketPulsePage() {
                     {realEdgeData.simplePlaybook.stopLossArea}
                   </span>
                   <p className="text-[11px] text-muted-foreground leading-tight">
-                    If price closes below here, today&apos;s trade idea is invalid. Exit immediately. Do not hold and hope.
+                    If price closes cleanly beyond here, today&apos;s setup is invalid. Exit immediately.
                   </p>
                 </div>
               </div>
@@ -1143,7 +1396,7 @@ export default function MarketPulsePage() {
         {/* ── TECHNICAL DETAILS COLLAPSIBLE TOGGLE ── */}
         <div className="flex items-center justify-between border-t border-border/40 pt-2">
           <span className="text-xs font-bold text-muted-foreground uppercase tracking-wider">
-            Detailed Institutional Analysis (FedWatch &bull; Straddle Move &bull; Reaction Divergence)
+            Detailed Macro Breakdown (Treasury Spread Proxy &bull; VIX Straddle &bull; Live Catalysts)
           </span>
           <Button
             size="sm"
@@ -1184,35 +1437,30 @@ export default function MarketPulsePage() {
             <CardContent className="p-4 space-y-4 text-xs">
               {/* Confluence 5-Component Breakdown */}
               <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
-                <div className="p-2.5 rounded-lg bg-muted/20 border border-border/40 space-y-1">
-                  <span className="text-[10px] uppercase font-bold text-muted-foreground block">1. COT Bias (35%)</span>
-                  <span className="text-xs font-bold text-emerald-400 block font-mono">+{realEdgeData.confluence.components.cotBias.score} pts</span>
-                  <p className="text-[11px] text-muted-foreground leading-tight">{realEdgeData.confluence.components.cotBias.label}</p>
-                </div>
-
-                <div className="p-2.5 rounded-lg bg-muted/20 border border-border/40 space-y-1">
-                  <span className="text-[10px] uppercase font-bold text-muted-foreground block">2. FedWatch (20%)</span>
-                  <span className="text-xs font-bold text-blue-400 block font-mono">+{realEdgeData.confluence.components.fedWatch.score} pts</span>
-                  <p className="text-[11px] text-muted-foreground leading-tight">{realEdgeData.confluence.components.fedWatch.label}</p>
-                </div>
-
-                <div className="p-2.5 rounded-lg bg-muted/20 border border-border/40 space-y-1">
-                  <span className="text-[10px] uppercase font-bold text-muted-foreground block">3. Expected Move (15%)</span>
-                  <span className="text-xs font-bold text-primary block font-mono">+{realEdgeData.confluence.components.expectedMove.score} pts</span>
-                  <p className="text-[11px] text-muted-foreground leading-tight">{realEdgeData.confluence.components.expectedMove.label}</p>
-                </div>
-
-                <div className="p-2.5 rounded-lg bg-muted/20 border border-border/40 space-y-1">
-                  <span className="text-[10px] uppercase font-bold text-muted-foreground block">4. Reaction Div (20%)</span>
-                  <span className="text-xs font-bold text-emerald-400 block font-mono">+{realEdgeData.confluence.components.reactionDivergence.score} pts</span>
-                  <p className="text-[11px] text-muted-foreground leading-tight">{realEdgeData.confluence.components.reactionDivergence.label}</p>
-                </div>
-
-                <div className="p-2.5 rounded-lg bg-muted/20 border border-border/40 space-y-1 col-span-2 sm:col-span-1">
-                  <span className="text-[10px] uppercase font-bold text-muted-foreground block">5. Price Level (10%)</span>
-                  <span className="text-xs font-bold text-amber-400 block font-mono">+{realEdgeData.confluence.components.priceLevel.score} pts</span>
-                  <p className="text-[11px] text-muted-foreground leading-tight">{realEdgeData.confluence.components.priceLevel.label}</p>
-                </div>
+                {[
+                  { title: "1. COT Bias (35%)", item: realEdgeData.confluence.components.cotBias },
+                  { title: "2. 2Y-Fed Proxy (20%)", item: realEdgeData.confluence.components.fedWatch },
+                  { title: "3. Vol / ADR (15%)", item: realEdgeData.confluence.components.expectedMove },
+                  { title: "4. Calendar Risk (20%)", item: realEdgeData.confluence.components.reactionDivergence },
+                  { title: "5. OI Flow (10%)", item: realEdgeData.confluence.components.priceLevel },
+                ].map((c, idx) => (
+                  <div
+                    key={c.title}
+                    className={cn(
+                      "p-2.5 rounded-lg bg-muted/20 border border-border/40 space-y-1",
+                      idx === 4 && "col-span-2 sm:col-span-1"
+                    )}
+                  >
+                    <span className="text-[10px] uppercase font-bold text-muted-foreground block">{c.title}</span>
+                    <span className={cn(
+                      "text-xs font-bold block font-mono",
+                      c.item.score > 0 ? "text-emerald-400" : c.item.score < 0 ? "text-rose-400" : "text-amber-400"
+                    )}>
+                      {c.item.score > 0 ? `+${c.item.score}` : c.item.score} pts
+                    </span>
+                    <p className="text-[11px] text-muted-foreground leading-tight">{c.item.label}</p>
+                  </div>
+                ))}
               </div>
 
               {/* Prop Firm Safeguard & Risk Warning */}
@@ -1240,35 +1488,43 @@ export default function MarketPulsePage() {
         {/* ── 4 DETAIL EDGE MODULES (2x2 GRID) ── */}
         {showTechnicalDetails && realEdgeData && (
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-            {/* ── MODULE 1: FEDWATCH RATE PROBABILITY DASHBOARD ── */}
+            {/* ── MODULE 1: RATE EXPECTATIONS PROXY (FRED 2Y YIELD VS FEDFUNDS) ── */}
             <Card className="border-border/60 bg-card/60 shadow-md">
               <CardHeader className="p-4 pb-2 border-b border-border/40">
                 <CardDescription className="text-[11px] font-bold uppercase tracking-wider text-blue-400 flex items-center justify-between">
-                  <span>Module 1: FedWatch Rate Probabilities</span>
-                  <Gauge className="w-4 h-4 text-blue-400" />
+                  <span>Module 1: Rate Expectations Proxy</span>
+                  <Badge variant="outline" className="text-[9px] font-mono border-blue-500/30 text-blue-300">
+                    {realEdgeData.fedRate.source === "FRED" ? "FRED Live Spread" : "Fallback Estimate"}
+                  </Badge>
                 </CardDescription>
                 <CardTitle className="text-base font-bold flex items-center justify-between pt-1">
-                  <span>FOMC Decision Probabilities</span>
+                  <span>2Y Treasury vs. FedFunds Proxy</span>
                   <Badge variant="outline" className="font-mono text-xs border-blue-500/30 text-blue-400">
-                    Next: {realEdgeData.fedRate.nextMeetingLabel} ({realEdgeData.fedRate.daysUntilMeeting}d)
+                    Next FOMC: {realEdgeData.fedRate.nextMeetingLabel} ({realEdgeData.fedRate.daysUntilMeeting}d)
                   </Badge>
                 </CardTitle>
               </CardHeader>
               <CardContent className="p-4 space-y-3.5 text-xs">
-                <div className="flex items-center justify-between bg-muted/20 p-2.5 rounded-lg border border-border/30">
+                <div className="grid grid-cols-3 gap-2 bg-muted/20 p-2.5 rounded-lg border border-border/30">
                   <div>
-                    <span className="text-[10px] text-muted-foreground uppercase font-bold block">Current Fed Funds Rate</span>
-                    <span className="text-lg font-black font-mono text-foreground">{realEdgeData.fedRate.currentRate.toFixed(2)}%</span>
+                    <span className="text-[10px] text-muted-foreground uppercase font-bold block">Fed Funds</span>
+                    <span className="text-base font-black font-mono text-foreground">{realEdgeData.fedRate.currentRate.toFixed(2)}%</span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] text-muted-foreground uppercase font-bold block">2Y Yield (DGS2)</span>
+                    <span className="text-base font-black font-mono text-sky-400">
+                      {(realEdgeData.fedRate.twoYearYield ?? realEdgeData.fedRate.currentRate).toFixed(2)}%
+                    </span>
                   </div>
                   <div className="text-right">
-                    <span className="text-[10px] text-muted-foreground uppercase font-bold block">Macro Regime Bias</span>
+                    <span className="text-[10px] text-muted-foreground uppercase font-bold block">Spread / Bias</span>
                     <Badge className={cn(
-                      "font-mono font-bold text-xs mt-0.5",
+                      "font-mono font-bold text-[11px] mt-0.5",
                       realEdgeData.fedRate.marketBias === "DOVISH" ? "bg-emerald-500/20 text-emerald-400 border border-emerald-500/30" :
                       realEdgeData.fedRate.marketBias === "HAWKISH" ? "bg-rose-500/20 text-rose-400 border border-rose-500/30" :
                       "bg-amber-500/20 text-amber-400 border border-amber-500/30"
                     )}>
-                      {realEdgeData.fedRate.marketBias} ({realEdgeData.fedRate.rateTrajectory})
+                      {(realEdgeData.fedRate.rateSpreadBps ?? 0) >= 0 ? "+" : ""}{realEdgeData.fedRate.rateSpreadBps ?? 0} bps ({realEdgeData.fedRate.marketBias})
                     </Badge>
                   </div>
                 </div>
@@ -1276,7 +1532,7 @@ export default function MarketPulsePage() {
                 {/* Probability Distribution Bars */}
                 <div className="space-y-2">
                   <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground block">
-                    Priced-In Distribution (FRED FedFunds Series):
+                    Bond-Implied Proxy Estimate (Not Official CME Options FedWatch):
                   </span>
                   
                   {/* Cut probability */}
@@ -1314,14 +1570,21 @@ export default function MarketPulsePage() {
                 </div>
 
                 {/* Actionable Fed Edge */}
-                <p className="text-foreground/90 leading-relaxed font-sans text-xs bg-muted/20 p-2.5 rounded-lg border border-border/30">
-                  <span className="font-bold text-blue-400 mr-1">Institutional Edge:</span>
-                  {realEdgeData.fedRate.edgeSignal}
-                </p>
+                <div className="space-y-1.5">
+                  <p className="text-foreground/90 leading-relaxed font-sans text-xs bg-muted/20 p-2.5 rounded-lg border border-border/30">
+                    <span className="font-bold text-blue-400 mr-1">Bond Spread Signal:</span>
+                    {realEdgeData.fedRate.edgeSignal}
+                  </p>
+                  {realEdgeData.fedRate.methodologyNote && (
+                    <p className="text-[10px] text-muted-foreground leading-tight px-1">
+                      {realEdgeData.fedRate.methodologyNote}
+                    </p>
+                  )}
+                </div>
               </CardContent>
             </Card>
 
-            {/* ── MODULE 2: EXPECTED MOVE CALCULATOR (NEWS STRADDLE PRICING) ── */}
+            {/* ── MODULE 2: EXPECTED MOVE CALCULATOR (LIVE CALENDAR + VIX ENVELOPES) ── */}
             <Card className="border-border/60 bg-card/60 shadow-md">
               <CardHeader className="p-4 pb-2 border-b border-border/40">
                 <CardDescription className="text-[11px] font-bold uppercase tracking-wider text-primary flex items-center justify-between">
@@ -1329,7 +1592,7 @@ export default function MarketPulsePage() {
                   <Zap className="w-4 h-4 text-primary" />
                 </CardDescription>
                 <CardTitle className="text-base font-bold flex items-center justify-between pt-1">
-                  <span>Catalyst Straddle Move Limits</span>
+                  <span>Catalyst Volatility Envelopes</span>
                   <Badge variant="outline" className="font-mono text-xs border-primary/30 text-primary">
                     VIX {realEdgeData.vixLevel.toFixed(1)} &bull; {selectedSymbol} Ref {realEdgeData.referencePrice}
                   </Badge>
@@ -1337,37 +1600,37 @@ export default function MarketPulsePage() {
               </CardHeader>
               <CardContent className="p-4 space-y-3 text-xs">
                 <div className="p-2 rounded bg-muted/20 border border-border/30 text-[11px] text-muted-foreground flex items-center justify-between">
-                  <span>Formula: <code className="text-primary font-mono font-bold">Price &times; (IV / 100) &times; &radic;(DTE / 252)</code></span>
-                  <span className="text-[10px] text-muted-foreground">ATM Straddle Implied Move</span>
+                  <span>Formula: <code className="text-primary font-mono font-bold">Ref &times; (VIX&times;&beta; / 100) &times; &radic;(DTE / 252)</code></span>
+                  <span className="text-[10px] text-muted-foreground">Live Calendar Events</span>
                 </div>
 
                 <div className="space-y-2.5 max-h-[310px] overflow-y-auto pr-1">
                   {realEdgeData.expectedMoves.map((evt, idx) => (
                     <div key={idx} className="p-2.5 rounded-xl border border-border/40 bg-muted/10 space-y-1.5">
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between gap-2">
                         <span className="font-bold text-foreground text-xs flex items-center gap-1.5">
-                          <Flame className="w-3.5 h-3.5 text-rose-400" />
+                          <Flame className={cn("w-3.5 h-3.5", evt.impact === "High" ? "text-rose-400" : "text-amber-400")} />
                           {evt.eventName}
                         </span>
-                        <Badge variant="outline" className="font-mono text-[10px] border-border/50 text-foreground">
-                          {evt.timeEST} EST &bull; in {evt.daysUntil}d
+                        <Badge variant="outline" className="font-mono text-[10px] border-border/50 text-foreground shrink-0">
+                          {evt.timeEST} EST &bull; {evt.daysUntil}d
                         </Badge>
                       </div>
 
                       <div className="grid grid-cols-3 gap-1.5 text-center font-mono text-[11px]">
                         <div className="p-1.5 rounded bg-primary/10 border border-primary/20">
-                          <span className="text-[9px] text-primary block uppercase font-bold font-sans">Expected Move</span>
-                          <span className="font-bold text-primary">&plusmn;{evt.expectedMovePts} pts ({evt.movePercent}%)</span>
+                          <span className="text-[9px] text-primary block uppercase font-bold font-sans">Est. Range</span>
+                          <span className="font-bold text-primary">&plusmn;{evt.expectedMovePts} ({evt.movePercent}%)</span>
                         </div>
 
                         <div className="p-1.5 rounded bg-amber-500/10 border border-amber-500/20">
                           <span className="text-[9px] text-amber-400 block uppercase font-bold font-sans">Absorption Zone</span>
-                          <span className="font-bold text-amber-300">&lt; {evt.absorptionThreshold} pts</span>
+                          <span className="font-bold text-amber-300">&lt; {evt.absorptionThreshold}</span>
                         </div>
 
                         <div className="p-1.5 rounded bg-emerald-500/10 border border-emerald-500/20">
-                          <span className="text-[9px] text-emerald-400 block uppercase font-bold font-sans">Momentum Break</span>
-                          <span className="font-bold text-emerald-300">&gt; {evt.momentumThreshold} pts</span>
+                          <span className="text-[9px] text-emerald-400 block uppercase font-bold font-sans">Expansion Break</span>
+                          <span className="font-bold text-emerald-300">&gt; {evt.momentumThreshold}</span>
                         </div>
                       </div>
 
@@ -1380,22 +1643,22 @@ export default function MarketPulsePage() {
               </CardContent>
             </Card>
 
-            {/* ── MODULE 3: NEWS REACTION DIVERGENCE SCORE ── */}
+            {/* ── MODULE 3: LIVE CATALYST PLAYBOOK & SURPRISE TRACKER ── */}
             <Card className="border-border/60 bg-card/60 shadow-md">
               <CardHeader className="p-4 pb-2 border-b border-border/40">
                 <CardDescription className="text-[11px] font-bold uppercase tracking-wider text-rose-400 flex items-center justify-between">
-                  <span>Module 3: News Reaction Divergence</span>
+                  <span>Module 3: Live Catalyst Playbook</span>
                   <Crosshair className="w-4 h-4 text-rose-400" />
                 </CardDescription>
                 <CardTitle className="text-base font-bold flex items-center justify-between pt-1">
-                  <span>Priced-In vs. Actual Move Score</span>
+                  <span>ForexFactory Red-Folder Planner</span>
                   <Badge className={cn(
                     "font-mono text-xs px-2 py-0.5",
                     realEdgeData.divergenceEngine.score >= 25 ? "bg-emerald-500/20 text-emerald-400 border border-emerald-500/30" :
                     realEdgeData.divergenceEngine.score <= -25 ? "bg-rose-500/20 text-rose-400 border border-rose-500/30" :
                     "bg-amber-500/20 text-amber-400 border border-amber-500/30"
                   )}>
-                    Divergence Score: {realEdgeData.divergenceEngine.score > 0 ? `+${realEdgeData.divergenceEngine.score}` : realEdgeData.divergenceEngine.score}
+                    {realEdgeData.divergenceEngine.bullishDivergences} Upcoming &bull; {realEdgeData.divergenceEngine.bearishDivergences} Released
                   </Badge>
                 </CardTitle>
               </CardHeader>
@@ -1404,92 +1667,79 @@ export default function MarketPulsePage() {
                   {realEdgeData.divergenceEngine.interpretation}
                 </p>
 
-                {/* Last 5 Events Table */}
-                <div className="space-y-2 border border-border/40 rounded-xl p-2 bg-muted/10 font-mono text-[11px]">
-                  <div className="grid grid-cols-4 pb-1 border-b border-border/30 text-[10px] uppercase font-bold text-muted-foreground font-sans">
+                {/* Live Calendar Events Table */}
+                <div className="space-y-2 border border-border/40 rounded-xl p-2.5 bg-muted/10 font-mono text-[11px]">
+                  <div className="grid grid-cols-3 pb-1 border-b border-border/30 text-[10px] uppercase font-bold text-muted-foreground font-sans">
                     <span>Event &amp; Print</span>
-                    <span className="text-center">Expected</span>
-                    <span className="text-center">Actual Reaction</span>
-                    <span className="text-right">Divergence Type</span>
+                    <span className="text-center">Timing / Status</span>
+                    <span className="text-right">Execution Plan</span>
                   </div>
 
                   {realEdgeData.divergenceEngine.events.map((evt, idx) => (
-                    <div key={idx} className="grid grid-cols-4 py-1.5 border-b border-border/20 last:border-b-0 items-center">
+                    <div key={idx} className="grid grid-cols-3 gap-2 py-1.5 border-b border-border/20 last:border-b-0 items-start">
                       <div>
                         <span className="font-bold text-foreground block font-sans text-xs">{evt.eventName}</span>
                         <span className="text-[10px] text-muted-foreground">{evt.actualPrint}</span>
                       </div>
 
-                      <div className="text-center">
-                        <Badge variant="outline" className="text-[9px] px-1 py-0 font-bold">
-                          {evt.expectedDirection}
+                      <div className="text-center pt-0.5">
+                        <Badge variant="outline" className="text-[10px] px-1.5 py-0 font-bold">
+                          {evt.actualMoveLabel}
                         </Badge>
                       </div>
 
-                      <div className="text-center font-bold text-foreground">
-                        {evt.actualMoveLabel}
-                      </div>
-
-                      <div className="text-right">
-                        <Badge className={cn(
-                          "text-[9px] px-1.5 py-0 font-bold",
-                          evt.reactionType === "DIVERGENCE_BULLISH" ? "bg-emerald-500/20 text-emerald-400 border border-emerald-500/30" :
-                          evt.reactionType === "ABSORPTION" ? "bg-amber-500/20 text-amber-400 border border-amber-500/30" :
-                          evt.reactionType === "DIVERGENCE_BEARISH" ? "bg-rose-500/20 text-rose-400 border border-rose-500/30" :
-                          "bg-blue-500/20 text-blue-400 border border-blue-500/30"
-                        )}>
-                          {evt.reactionType.replace("_", " ")}
-                        </Badge>
-                      </div>
+                      <p className="text-[10px] text-muted-foreground font-sans text-right leading-tight">
+                        {evt.edgeNote}
+                      </p>
                     </div>
                   ))}
                 </div>
 
                 <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/20 text-emerald-300 text-xs">
-                  <span className="font-bold font-sans block">Actionable News Edge:</span>
+                  <span className="font-bold font-sans block">Execution Rule:</span>
                   <p className="text-foreground/90 leading-tight mt-0.5">{realEdgeData.divergenceEngine.actionableEdge}</p>
                 </div>
               </CardContent>
             </Card>
 
-            {/* ── MODULE 4: DYNAMIC PRICE LEVEL & LIQUIDITY LADDER ── */}
+            {/* ── MODULE 4: VOLATILITY-PROJECTED PRICE LEVEL LADDER ── */}
             <Card className="border-border/60 bg-card/60 shadow-md">
               <CardHeader className="p-4 pb-2 border-b border-border/40">
                 <CardDescription className="text-[11px] font-bold uppercase tracking-wider text-emerald-400 flex items-center justify-between">
-                  <span>Module 4: Dynamic Price Level Ladder</span>
+                  <span>Module 4: Volatility Price Ladder</span>
                   <Target className="w-4 h-4 text-emerald-400" />
                 </CardDescription>
                 <CardTitle className="text-base font-bold flex items-center justify-between pt-1">
-                  <span>Institutional Liquidity Pools</span>
+                  <span>Projected Range &amp; Magnet Levels</span>
                   <Badge variant="outline" className="font-mono text-xs border-emerald-500/30 text-emerald-400">
-                    ADR: &plusmn;{realEdgeData.priceLevels.dailyAdrEstimate} pts
+                    Est. ADR: &plusmn;{realEdgeData.priceLevels.dailyAdrEstimate}
                   </Badge>
                 </CardTitle>
               </CardHeader>
               <CardContent className="p-4 space-y-3 text-xs">
                 <p className="text-muted-foreground text-xs leading-relaxed">
-                  Levels computed dynamically around current <strong className="text-foreground">{selectedSymbol} reference price ({realEdgeData.referencePrice})</strong>. Algorithms target resting liquidity pools above swing highs and below swing lows:
+                  VIX-projected volatility bands anchored to your <strong className="text-foreground">{selectedSymbol} Reference Price ({realEdgeData.referencePrice})</strong> (estimates only — verify actual swing highs/lows on TradingView):
                 </p>
 
                 {/* Visual Ladder */}
                 <div className="space-y-1.5 font-mono text-[11px]">
-                  {/* PWH / Target */}
+                  {/* Projected Weekly Upper */}
                   <div className="p-2 rounded-lg bg-rose-500/10 border border-rose-500/20 flex items-center justify-between">
-                    <span className="text-rose-400 font-bold font-sans">Previous Week High Target</span>
-                    <span className="font-bold text-foreground">{realEdgeData.priceLevels.prevWeekHigh.toLocaleString()} (+{realEdgeData.priceLevels.prevWeekHigh - realEdgeData.referencePrice} pts)</span>
+                    <span className="text-rose-400 font-bold font-sans">Weekly Projected Upper (+0.95 ADR)</span>
+                    <span className="font-bold text-foreground">{realEdgeData.priceLevels.prevWeekHigh.toLocaleString()}</span>
                   </div>
 
                   {/* Round number above */}
                   <div className="p-2 rounded-lg bg-rose-500/5 border border-rose-500/15 flex items-center justify-between">
-                    <span className="text-rose-300 font-sans">Major Round Number (Institutional Magnet)</span>
+                    <span className="text-rose-300 font-sans">Major Round Number Above</span>
                     <span className="font-bold text-foreground">{realEdgeData.priceLevels.roundNumberAbove.toLocaleString()}</span>
                   </div>
 
-                  {/* Buy-Side Liquidity Pool */}
+                  {/* Upper Vol Pool */}
                   <div className="p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/25 flex items-center justify-between">
                     <div>
-                      <span className="text-emerald-400 font-bold font-sans block">Buy-Side Stop Pool (Resting Orders)</span>
-                      <span className="text-[10px] text-muted-foreground font-sans">Stop-runs into this pool trigger short squeezes</span>
+                      <span className="text-emerald-400 font-bold font-sans block">Upper Expansion Band (+0.35 to +0.55 ADR)</span>
+                      <span className="text-[10px] text-muted-foreground font-sans">Likely intraday upside stretch / resistance</span>
                     </div>
                     <span className="font-bold text-emerald-400 text-xs">
                       {realEdgeData.priceLevels.buySidePool.low.toLocaleString()} &ndash; {realEdgeData.priceLevels.buySidePool.high.toLocaleString()}
@@ -1500,16 +1750,16 @@ export default function MarketPulsePage() {
                   <div className="p-2.5 rounded-lg bg-primary/20 border-2 border-primary/40 flex items-center justify-between shadow-inner">
                     <span className="text-primary font-bold font-sans uppercase flex items-center gap-1.5">
                       <span className="w-2 h-2 rounded-full bg-primary animate-ping" />
-                      Current Reference Anchor
+                      User Spot Reference Anchor
                     </span>
                     <span className="font-black text-foreground text-sm">{realEdgeData.referencePrice.toLocaleString()}</span>
                   </div>
 
-                  {/* Sell-Side Liquidity Pool */}
+                  {/* Lower Vol Pool */}
                   <div className="p-2 rounded-lg bg-rose-500/10 border border-rose-500/25 flex items-center justify-between">
                     <div>
-                      <span className="text-rose-400 font-bold font-sans block">Sell-Side Stop Pool (Resting Orders)</span>
-                      <span className="text-[10px] text-muted-foreground font-sans">Break below this pool triggers flush runs</span>
+                      <span className="text-rose-400 font-bold font-sans block">Lower Expansion Band (-0.35 to -0.55 ADR)</span>
+                      <span className="text-[10px] text-muted-foreground font-sans">Likely intraday pullback zone / support</span>
                     </div>
                     <span className="font-bold text-rose-400 text-xs">
                       {realEdgeData.priceLevels.sellSidePool.low.toLocaleString()} &ndash; {realEdgeData.priceLevels.sellSidePool.high.toLocaleString()}
@@ -1518,14 +1768,14 @@ export default function MarketPulsePage() {
 
                   {/* Round number below */}
                   <div className="p-2 rounded-lg bg-emerald-500/5 border border-emerald-500/15 flex items-center justify-between">
-                    <span className="text-emerald-300 font-sans">Major Round Number (Support Defense)</span>
+                    <span className="text-emerald-300 font-sans">Major Round Number Below</span>
                     <span className="font-bold text-foreground">{realEdgeData.priceLevels.roundNumberBelow.toLocaleString()}</span>
                   </div>
 
-                  {/* PWL / Target */}
+                  {/* Projected Weekly Lower */}
                   <div className="p-2 rounded-lg bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-between">
-                    <span className="text-emerald-400 font-bold font-sans">Previous Week Low Target</span>
-                    <span className="font-bold text-foreground">{realEdgeData.priceLevels.prevWeekLow.toLocaleString()} ({realEdgeData.priceLevels.prevWeekLow - realEdgeData.referencePrice} pts)</span>
+                    <span className="text-emerald-400 font-bold font-sans">Weekly Projected Lower (-0.95 ADR)</span>
+                    <span className="font-bold text-foreground">{realEdgeData.priceLevels.prevWeekLow.toLocaleString()}</span>
                   </div>
                 </div>
               </CardContent>

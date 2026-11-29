@@ -6,6 +6,8 @@ import {
   CotDataPoint, 
   CotReportSummary, 
   CotReleaseInfo,
+  CotHorizonSnapshot,
+  CotYearComparison,
   EconomicEvent,
   AiMacroBriefing,
   SentimentRegime,
@@ -29,17 +31,273 @@ import { authOptions } from "@/app/api/auth/[...nextauth]/route"
 const memoryCache: {
   cot: Record<string, { data: CotReportSummary; timestamp: number }>
   calendar: { data: EconomicEvent[]; timestamp: number } | null
-  vix: { value: number; timestamp: number } | null
-  fedFunds: { value: number; timestamp: number } | null
+  vix: { value: number; isLive: boolean; timestamp: number } | null
+  fedFunds: { value: number; isLive: boolean; timestamp: number } | null
+  dgs2: { value: number; isLive: boolean; timestamp: number } | null
 } = {
   cot: {},
   calendar: null,
   vix: null,
   fedFunds: null,
+  dgs2: null,
 }
 
 const CACHE_TTL_COT = 1000 * 60 * 60 * 4 // 4 hours for COT (updates once per week on Friday)
 const CACHE_TTL_CALENDAR = 1000 * 60 * 15 // 15 minutes for calendar
+
+/**
+ * Dynamically compute the next scheduled CFTC COT release date/time.
+ * CFTC publishes weekly every Friday at 3:30 PM ET (postponed to Monday if Friday is a US Federal Holiday).
+ */
+function computeNextCftcRelease(): { nextScheduledRelease: string; scheduleNote: string } {
+  const US_HOLIDAYS = new Set([
+    // 2026 Federal Holidays
+    "2026-01-01", "2026-01-19", "2026-02-16", "2026-05-25", "2026-06-19",
+    "2026-07-03", "2026-09-07", "2026-10-12", "2026-11-11", "2026-11-26", "2026-12-25",
+    // 2027 Federal Holidays
+    "2027-01-01", "2027-01-18", "2027-02-15", "2027-05-31", "2027-06-18",
+    "2027-07-05", "2027-09-06", "2027-10-11", "2027-11-11", "2027-11-25", "2027-12-24",
+  ])
+
+  const formatNyYmd = (d: Date) =>
+    new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/New_York",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(d)
+
+  const nyParts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    weekday: "short",
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+    timeZoneName: "short",
+  }).formatToParts(new Date())
+
+  const getPart = (type: string) => nyParts.find((p) => p.type === type)?.value || ""
+  const weekday = getPart("weekday")
+  const nyHour = parseInt(getPart("hour") || "12", 10)
+  const nyMinute = parseInt(getPart("minute") || "0", 10)
+  const tzAbbr = getPart("timeZoneName") || "EST"
+  const istTime = tzAbbr.includes("EDT") ? "1:00 AM IST" : "2:00 AM IST"
+
+  const todayNyStr = formatNyYmd(new Date())
+  const nowNoonUtc = new Date(`${todayNyStr}T12:00:00Z`)
+  const weekdayMap: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 }
+  const nyDow = weekdayMap[weekday] ?? nowNoonUtc.getUTCDay()
+  const beforeReleaseCutoff = nyHour < 15 || (nyHour === 15 && nyMinute < 30)
+
+  // Check if any day in a given Friday's business week (Mon-Fri) is a US Federal Holiday
+  const hasWeekHoliday = (fridayUtc: Date) => {
+    for (let offset = 0; offset <= 4; offset++) {
+      const d = new Date(fridayUtc.getTime() - offset * 86400000).toISOString().split("T")[0]
+      if (US_HOLIDAYS.has(d)) return true
+    }
+    return false
+  }
+
+  // Find the Friday of the most recent/current Fri-Mon release window
+  const daysSinceFri = (nyDow - 5 + 7) % 7 // Fri=0, Sat=1, Sun=2, Mon=3, Tue=4, Wed=5, Thu=6
+  const recentFriUtc = new Date(nowNoonUtc.getTime() - daysSinceFri * 86400000)
+
+  let releaseDateUtc: Date
+  let holidayDelayed = false
+
+  if (daysSinceFri === 0 && beforeReleaseCutoff && !hasWeekHoliday(recentFriUtc)) {
+    // Non-holiday Friday before 3:30 PM ET -> releases today
+    releaseDateUtc = nowNoonUtc
+  } else if (
+    hasWeekHoliday(recentFriUtc) &&
+    (daysSinceFri === 0 || daysSinceFri === 1 || daysSinceFri === 2 || (daysSinceFri === 3 && beforeReleaseCutoff))
+  ) {
+    // Holiday-delayed week (Fri/Sat/Sun or Mon before 3:30 PM ET) -> releases on Monday (recentFri + 3d)
+    releaseDateUtc = new Date(recentFriUtc.getTime() + 3 * 86400000)
+    holidayDelayed = true
+  } else {
+    // Normal upcoming Friday (next week if currently Fri after 3:30 PM or Sat-Thu)
+    const daysToNextFri = nyDow === 5 ? 7 : (5 - nyDow + 7) % 7
+    const nextFriUtc = new Date(nowNoonUtc.getTime() + daysToNextFri * 86400000)
+    if (hasWeekHoliday(nextFriUtc)) {
+      releaseDateUtc = new Date(nextFriUtc.getTime() + 3 * 86400000)
+      holidayDelayed = true
+    } else {
+      releaseDateUtc = nextFriUtc
+    }
+  }
+
+  const releaseStr = releaseDateUtc.toISOString().split("T")[0]
+  const label = new Intl.DateTimeFormat("en-US", {
+    timeZone: "UTC",
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+  }).format(releaseDateUtc)
+
+  const prefix = releaseStr === todayNyStr ? `Today (${label})` : label
+  const nextScheduledRelease = `${prefix} @ 3:30 PM ${tzAbbr} / ${istTime}${holidayDelayed ? " (Holiday Delay)" : ""}`
+  const scheduleNote =
+    "CFTC publishes weekly COT positioning data every Friday at 3:30 PM ET (reflecting Tuesday's close). When a US Federal Holiday falls on Friday or earlier in the release week, publication is officially postponed to Monday 3:30 PM ET."
+
+  return { nextScheduledRelease, scheduleNote }
+}
+
+/**
+ * Multi-horizon Year-over-Year COT comparison & ratio effect engine.
+ * Compares Speculator L/S ratio, Net Momentum, Open Interest flow, and past positioning analogs.
+ */
+function computeCotYearComparison(sorted: CotDataPoint[]): CotYearComparison {
+  const safeRatio = (pt: CotDataPoint) =>
+    pt.nonCommercialShort > 0
+      ? Number((pt.nonCommercialLong / pt.nonCommercialShort).toFixed(2))
+      : pt.nonCommercialLong > 0 ? 10 : 1
+
+  const safeLongShare = (pt: CotDataPoint) => {
+    const total = pt.nonCommercialLong + pt.nonCommercialShort
+    return total > 0 ? Math.round((pt.nonCommercialLong / total) * 100) : 50
+  }
+
+  const n = sorted.length
+  const latest = sorted[n - 1]
+  const ratioNow = safeRatio(latest)
+  const longShareNowPct = safeLongShare(latest)
+
+  // Pick nearest reports to 4W (~1M), 13W (~3M), 26W (~6M), 52W (~1Y)
+  const idxAtOffset = (weeksAgo: number) => Math.max(0, n - 1 - weeksAgo)
+  const horizonSpecs = [
+    { label: "Now", idx: n - 1 },
+    { label: "1 Month Ago", idx: idxAtOffset(4) },
+    { label: "3 Months Ago", idx: idxAtOffset(13) },
+    { label: "6 Months Ago", idx: idxAtOffset(26) },
+    { label: n >= 52 ? "1 Year Ago" : `${Math.max(1, n - 1)}W Ago`, idx: idxAtOffset(51) },
+  ]
+
+  const horizons: CotHorizonSnapshot[] = horizonSpecs.map(({ label, idx }) => {
+    const pt = sorted[idx]
+    const r = safeRatio(pt)
+    const pctVsNow = r > 0 ? Number((((ratioNow - r) / r) * 100).toFixed(1)) : 0
+    return {
+      label,
+      date: pt.date,
+      long: pt.nonCommercialLong,
+      short: pt.nonCommercialShort,
+      net: pt.nonCommercialNet,
+      commercialNet: pt.commercialNet,
+      openInterest: pt.openInterest,
+      lsRatio: r,
+      longSharePct: safeLongShare(pt),
+      lsRatioChangePctVsNow: pctVsNow,
+    }
+  })
+
+  // Evaluate 1-year window (trailing 52 reports) for averages/extremes
+  const trailing1Y = sorted.slice(Math.max(0, n - 52))
+  const ratios1Y = trailing1Y.map(safeRatio)
+  const lsRatio1YrAvg = Number((ratios1Y.reduce((a, b) => a + b, 0) / ratios1Y.length).toFixed(2))
+  const lsRatio1YrHigh = Math.max(...ratios1Y)
+  const lsRatio1YrLow = Math.min(...ratios1Y)
+  const ratioSpan = lsRatio1YrHigh - lsRatio1YrLow || 1
+  const lsRatioPercentile = Math.round(((ratioNow - lsRatio1YrLow) / ratioSpan) * 100)
+
+  const pt4W = sorted[idxAtOffset(4)]
+  const pt13W = sorted[idxAtOffset(13)]
+  const pt1Y = trailing1Y[0]
+
+  const netMomentum4W = latest.nonCommercialNet - pt4W.nonCommercialNet
+  const netMomentum13W = latest.nonCommercialNet - pt13W.nonCommercialNet
+  const oiChange4WPct = pt4W.openInterest > 0
+    ? Number((((latest.openInterest - pt4W.openInterest) / pt4W.openInterest) * 100).toFixed(1))
+    : 0
+  const oiChange1YrPct = pt1Y.openInterest > 0
+    ? Number((((latest.openInterest - pt1Y.openInterest) / pt1Y.openInterest) * 100).toFixed(1))
+    : 0
+
+  // Classify Open Interest + Net Flow Regime (textbook institutional confirmation)
+  let oiRegimeLabel: CotYearComparison["oiRegimeLabel"] = "Balanced Flow"
+  if (netMomentum4W > 3000 && oiChange4WPct > 1.5) {
+    oiRegimeLabel = "Fresh Longs Inflow"
+  } else if (netMomentum4W > 3000 && oiChange4WPct <= -1.0) {
+    oiRegimeLabel = "Short Covering Rally"
+  } else if (netMomentum4W < -3000 && oiChange4WPct > 1.5) {
+    oiRegimeLabel = "Fresh Shorts Aggressive"
+  } else if (netMomentum4W < -3000 && oiChange4WPct <= -1.0) {
+    oiRegimeLabel = "Long Liquidation"
+  }
+
+  // Scan historical records (with at least 4 subsequent weeks ahead) for similar COT Index zones (±15 pts)
+  const analogs: { date: string; next4WNetShift: number }[] = []
+  let i = 0
+  while (i < n - 5) {
+    const pt = sorted[i]
+    if (Math.abs(pt.cotIndex - latest.cotIndex) <= 15) {
+      const futurePt = sorted[i + 4]
+      analogs.push({
+        date: pt.date,
+        next4WNetShift: futurePt.nonCommercialNet - pt.nonCommercialNet,
+      })
+      i += 4 // skip forward 4 weeks so we count distinct multi-month episodes, not adjacent weeks
+    } else {
+      i += 1
+    }
+  }
+
+  const historicalAnalogCount = analogs.length
+  const historicalAnalogAvg4WNetShift = analogs.length > 0
+    ? Math.round(analogs.reduce((s, a) => s + a.next4WNetShift, 0) / analogs.length)
+    : 0
+  const historicalAnalogDates = analogs.slice(-4).map((a) => a.date)
+
+  // Determine Market Effect Verdict
+  const ratioDiff3M = horizons[2]?.lsRatioChangePctVsNow ?? 0
+  let effectVerdict: CotYearComparison["effectVerdict"] = "LOW_CONVICTION_CHOP"
+  let effectHeadline = ""
+  let effectAnalysis = ""
+
+  if (latest.cotIndex >= 85 || lsRatioPercentile >= 88) {
+    effectVerdict = "HIGH_REVERSAL_RISK"
+    effectHeadline = `Overcrowded Longs (${ratioNow.toFixed(2)}x L/S — ${lsRatioPercentile}th Percentile of Year)`
+    effectAnalysis = `Speculator Long/Short ratio sits at ${ratioNow.toFixed(2)}x vs the 1-year average of ${lsRatio1YrAvg.toFixed(2)}x (${ratioDiff3M >= 0 ? "+" : ""}${ratioDiff3M}% over 3 months). Historically when crowding reaches the top decile, ${historicalAnalogCount > 0 ? `over ${historicalAnalogCount} similar prior episodes speculators averaged a ${historicalAnalogAvg4WNetShift >= 0 ? "+" : ""}${historicalAnalogAvg4WNetShift.toLocaleString()} contract shift over the next 4 weeks` : "late breakout buyers often face sharp flush/squeeze pullbacks before trend continuation"}.`
+  } else if (latest.cotIndex <= 15 || lsRatioPercentile <= 12) {
+    effectVerdict = "SQUEEZE_SETUP"
+    effectHeadline = `Oversold / Short Squeeze Zone (${ratioNow.toFixed(2)}x L/S — ${lsRatioPercentile}th Percentile of Year)`
+    effectAnalysis = `Speculator L/S ratio is compressed at ${ratioNow.toFixed(2)}x vs 1-year average ${lsRatio1YrAvg.toFixed(2)}x. Positioning is near yearly lows (${longShareNowPct}% long share). ${historicalAnalogCount > 0 ? `Across ${historicalAnalogCount} past occurrences near this zone, average 4-week positioning shifted by ${historicalAnalogAvg4WNetShift >= 0 ? "+" : ""}${historicalAnalogAvg4WNetShift.toLocaleString()} net contracts.` : "Heavily shorted regimes frequently trigger sharp short-covering rallies."}`
+  } else if (Math.abs(netMomentum4W) >= 8000 && oiChange4WPct > 1.0) {
+    effectVerdict = "TREND_ACCELERATION"
+    const isBullFlow = netMomentum4W >= 0
+    effectHeadline = `${oiRegimeLabel} (${isBullFlow ? "+" : ""}${netMomentum4W.toLocaleString()} Net in 4W + OI Rising)`
+    effectAnalysis = `Institutions are actively expanding ${isBullFlow ? "long" : "short"} positions with Open Interest up ${oiChange4WPct}% over 4 weeks and L/S ratio moving to ${ratioNow.toFixed(2)}x (${ratioDiff3M >= 0 ? "+" : ""}${ratioDiff3M}% vs 3M ago). Rising OI combined with ${isBullFlow ? "rising long inflows confirms genuine upside capital commitment" : "aggressive short selling confirms real institutional bearish pressure"} rather than simple position unwinding.`
+  } else {
+    effectVerdict = "LOW_CONVICTION_CHOP"
+    effectHeadline = `Mid-Range Positioning (${ratioNow.toFixed(2)}x L/S vs ${lsRatio1YrAvg.toFixed(2)}x 1Y Avg)`
+    effectAnalysis = `Current L/S ratio (${ratioNow.toFixed(2)}x) sits at the ${lsRatioPercentile}th percentile of its 1-year range (${lsRatio1YrLow.toFixed(2)}x – ${lsRatio1YrHigh.toFixed(2)}x) with ${oiRegimeLabel.toLowerCase()}. Positioning alone does not force an extreme directional effect this week — follow intraday structure and Red Folder catalysts.`
+  }
+
+  return {
+    horizons,
+    lsRatioNow: ratioNow,
+    lsRatio1YrAvg,
+    lsRatio1YrHigh,
+    lsRatio1YrLow,
+    lsRatioPercentile,
+    longShareNowPct,
+    netMomentum4W,
+    netMomentum13W,
+    oiChange4WPct,
+    oiChange1YrPct,
+    oiRegimeLabel,
+    effectVerdict,
+    effectHeadline,
+    effectAnalysis,
+    historicalAnalogCount,
+    historicalAnalogAvg4WNetShift,
+    historicalAnalogDates,
+    dataWeeksCount: n,
+  }
+}
 
 /**
  * 1. Fetch & parse live weekly COT report from CFTC Public Open Data
@@ -58,7 +316,7 @@ export async function getCotReportAction(
     }
 
     const searchTerm = config.cftcSearchTerm
-    const url = `https://publicreporting.cftc.gov/resource/6dca-aqww.json?$where=upper(market_and_exchange_names)%20like%20'%25${encodeURIComponent(searchTerm)}%25'&$order=report_date_as_yyyy_mm_dd%20DESC&$limit=60`
+    const url = `https://publicreporting.cftc.gov/resource/6dca-aqww.json?$where=upper(market_and_exchange_names)%20like%20'%25${encodeURIComponent(searchTerm)}%25'&$order=report_date_as_yyyy_mm_dd%20DESC&$limit=110`
 
     let records: any[] = []
     try {
@@ -124,18 +382,19 @@ export async function getCotReportAction(
       }
     })
 
-    // Calculate Min & Max for COT Index (26-week lookback)
-    const nonCommNets = sorted.map(p => p.nonCommercialNet)
-    const minNet = Math.min(...nonCommNets)
-    const maxNet = Math.max(...nonCommNets)
-    const netRange = maxNet - minNet || 1
-
+    // Calculate Rolling 52-Week Min & Max for COT Index + WoW Changes
     for (let i = 0; i < sorted.length; i++) {
       if (i > 0) {
         sorted[i].wowCommercialChange = sorted[i].commercialNet - sorted[i - 1].commercialNet
         sorted[i].wowNonCommercialChange = sorted[i].nonCommercialNet - sorted[i - 1].nonCommercialNet
       }
-      sorted[i].cotIndex = Math.round(((sorted[i].nonCommercialNet - minNet) / netRange) * 100)
+      const windowStart = Math.max(0, i - 51)
+      const windowEnd = Math.max(Math.min(sorted.length, 26), i + 1)
+      const windowNets = sorted.slice(windowStart, windowEnd).map(p => p.nonCommercialNet)
+      const wMin = Math.min(...windowNets)
+      const wMax = Math.max(...windowNets)
+      const wRange = wMax - wMin || 1
+      sorted[i].cotIndex = Math.round(((sorted[i].nonCommercialNet - wMin) / wRange) * 100)
     }
 
     const current = sorted[sorted.length - 1]
@@ -187,6 +446,9 @@ export async function getCotReportAction(
     const biasScore = rawScore === 0 ? (isSeqBullish ? 30 : -30) : rawScore
     const biasLabel: "LONG" | "SHORT" | "NEUTRAL" = biasScore > 0 ? "LONG" : biasScore < 0 ? "SHORT" : "NEUTRAL"
 
+    const dynamicRelease = computeNextCftcRelease()
+    const yearComparison = computeCotYearComparison(sorted)
+
     const summary: CotReportSummary = {
       symbol,
       symbolName: config.name,
@@ -211,11 +473,12 @@ export async function getCotReportAction(
         label: seqLabel,
         isBullish: isSeqBullish
       },
+      yearComparison,
       releaseInfo: {
         latestOfficialDate: current.date,
-        nextScheduledRelease: "Today (Mon, Nov 16) @ 3:30 PM EST / 2:00 AM IST",
+        nextScheduledRelease: dynamicRelease.nextScheduledRelease,
         isUpToDate: true,
-        scheduleNote: "CFTC releases official weekly reports on Fridays at 3:30 PM EST. When a US Federal Holiday occurs (Veterans Day on Nov 11), publication is officially postponed by CFTC to Monday 3:30 PM EST.",
+        scheduleNote: dynamicRelease.scheduleNote,
         statusBadge: "Live from CFTC • Up to Date"
       }
     }
@@ -654,6 +917,9 @@ function generateCuratedFallbackCot(symbol: MacroSymbol): CotReportSummary {
   const biasScore = 30
   const biasLabel: "LONG" | "SHORT" | "NEUTRAL" = "LONG"
 
+  const dynamicRelease = computeNextCftcRelease()
+  const yearComparison = computeCotYearComparison(history)
+
   return {
     symbol,
     symbolName: config.name,
@@ -678,12 +944,13 @@ function generateCuratedFallbackCot(symbol: MacroSymbol): CotReportSummary {
       label: seqLabel,
       isBullish: isSeqBullish
     },
+    yearComparison,
     releaseInfo: {
       latestOfficialDate: current.date,
-      nextScheduledRelease: "Today (Mon, Nov 16) @ 3:30 PM EST / 2:00 AM IST",
-      isUpToDate: true,
-      scheduleNote: "CFTC releases official weekly reports on Fridays at 3:30 PM EST. When a US Federal Holiday occurs (Veterans Day on Nov 11), publication is officially postponed by CFTC to Monday 3:30 PM EST.",
-      statusBadge: "Live from CFTC • Up to Date"
+      nextScheduledRelease: dynamicRelease.nextScheduledRelease,
+      isUpToDate: false,
+      scheduleNote: dynamicRelease.scheduleNote,
+      statusBadge: "Offline Fallback (CFTC API Unreachable)"
     }
   }
 }
@@ -768,16 +1035,24 @@ function generateFallbackEconomicCalendar(): EconomicEvent[] {
 // FRED (FEDERAL RESERVE BANK OF ST. LOUIS) FREE DATA FETCHERS
 // ══════════════════════════════════════════════════════════════════════════════
 
-async function fetchFredVix(): Promise<number> {
-  if (memoryCache.vix && Date.now() - memoryCache.vix.timestamp < 1000 * 60 * 30) {
-    return memoryCache.vix.value
+async function fetchFredSeries(
+  seriesId: string,
+  cacheKey: "vix" | "fedFunds" | "dgs2",
+  ttlMs: number,
+  minValid: number,
+  maxValid: number,
+  fallbackValue: number
+): Promise<{ value: number; isLive: boolean }> {
+  const cached = memoryCache[cacheKey]
+  if (cached && Date.now() - cached.timestamp < ttlMs) {
+    return { value: cached.value, isLive: cached.isLive }
   }
   try {
     const controller = new AbortController()
     const timeout = setTimeout(() => controller.abort(), 3500)
-    const res = await fetch("https://fred.stlouisfed.org/graph/fredgraph.csv?id=VIXCLS", {
+    const res = await fetch(`https://fred.stlouisfed.org/graph/fredgraph.csv?id=${seriesId}`, {
       signal: controller.signal,
-      next: { revalidate: 1800 }
+      next: { revalidate: Math.floor(ttlMs / 1000) }
     })
     clearTimeout(timeout)
     if (res.ok) {
@@ -787,53 +1062,39 @@ async function fetchFredVix(): Promise<number> {
         const parts = lines[i].split(",")
         if (parts.length >= 2) {
           const val = parseFloat(parts[1]?.trim())
-          if (!isNaN(val) && val > 5 && val < 90) {
-            memoryCache.vix = { value: val, timestamp: Date.now() }
-            return val
+          if (!isNaN(val) && val > minValid && val < maxValid) {
+            memoryCache[cacheKey] = { value: val, isLive: true, timestamp: Date.now() }
+            return { value: val, isLive: true }
           }
         }
       }
     }
   } catch (err) {
-    console.warn("[macro-actions] Failed to fetch live VIX from FRED, using fallback", err)
+    console.warn(`[macro-actions] Failed to fetch live ${seriesId} from FRED, using fallback`, err)
   }
-  return 15.2
+  return { value: fallbackValue, isLive: false }
 }
 
-async function fetchFredFedFunds(): Promise<number> {
-  if (memoryCache.fedFunds && Date.now() - memoryCache.fedFunds.timestamp < 1000 * 60 * 60 * 2) {
-    return memoryCache.fedFunds.value
-  }
-  try {
-    const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), 3500)
-    const res = await fetch("https://fred.stlouisfed.org/graph/fredgraph.csv?id=FEDFUNDS", {
-      signal: controller.signal,
-      next: { revalidate: 3600 * 4 }
-    })
-    clearTimeout(timeout)
-    if (res.ok) {
-      const csv = await res.text()
-      const lines = csv.trim().split("\n")
-      for (let i = lines.length - 1; i >= 0; i--) {
-        const parts = lines[i].split(",")
-        if (parts.length >= 2) {
-          const val = parseFloat(parts[1]?.trim())
-          if (!isNaN(val) && val > 0 && val < 20) {
-            memoryCache.fedFunds = { value: val, timestamp: Date.now() }
-            return val
-          }
-        }
-      }
-    }
-  } catch (err) {
-    console.warn("[macro-actions] Failed to fetch live FEDFUNDS from FRED, using fallback", err)
-  }
-  return 4.60
+function roundForSymbol(val: number, symbol: MacroSymbol): number {
+  if (symbol === "6E" || symbol === "6B") return Number(val.toFixed(4))
+  if (symbol === "CL") return Number(val.toFixed(2))
+  if (symbol === "GC" || symbol === "RTY") return Math.round(val * 10) / 10
+  return Math.round(val)
+}
+
+function roundStepForSymbol(symbol: MacroSymbol): { major: number; minor: number } {
+  if (symbol === "6E" || symbol === "6B") return { major: 0.01, minor: 0.005 }
+  if (symbol === "CL") return { major: 5, minor: 2.5 }
+  if (symbol === "GC") return { major: 100, minor: 50 }
+  if (symbol === "RTY") return { major: 100, minor: 50 }
+  if (symbol === "BTC") return { major: 2000, minor: 1000 }
+  if (symbol === "YM") return { major: 500, minor: 250 }
+  if (symbol === "ES") return { major: 100, minor: 50 }
+  return { major: 500, minor: 250 }
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
-// 4. REAL AI EDGE ENGINE ACTION (Beyond Trade Review)
+// 4. REAL AI EDGE ENGINE ACTION (Honest Macro Data Integration)
 // ══════════════════════════════════════════════════════════════════════════════
 
 export async function getRealEdgeDataAction(
@@ -845,14 +1106,21 @@ export async function getRealEdgeDataAction(
       ? userReferencePrice
       : (DEFAULT_REFERENCE_PRICES[symbol] || 27750)
 
-    const [vixLevel, fedRateVal] = await Promise.all([
-      fetchFredVix(),
-      fetchFredFedFunds()
+    const [vixRes, fedRes, dgs2Res, calRes, cotRes] = await Promise.all([
+      fetchFredSeries("VIXCLS", "vix", 1000 * 60 * 30, 5, 90, 16.5),
+      fetchFredSeries("FEDFUNDS", "fedFunds", 1000 * 60 * 60 * 2, 0, 20, 4.58),
+      fetchFredSeries("DGS2", "dgs2", 1000 * 60 * 60 * 2, 0, 20, 4.25),
+      getEconomicCalendarAction(),
+      getCotReportAction(symbol, false)
     ])
 
+    const vixLevel = vixRes.value
+    const fedRateVal = fedRes.value
+    const dgs2Val = dgs2Res.value
+    const cotData = cotRes.data
     const beta = SYMBOL_VOLATILITY_BETAS[symbol] || 1.65
 
-    // ── Module 1: Fed Rate Expectations ──
+    // ── Module 1: Rate Expectations Proxy (Real FRED 2Y Treasury Yield vs FedFunds Spread) ──
     const now = new Date()
     const FOMC_MEETINGS = [
       { date: "2026-01-28", label: "Jan 28, 2026" },
@@ -864,65 +1132,138 @@ export async function getRealEdgeDataAction(
       { date: "2026-11-04", label: "Nov 04, 2026" },
       { date: "2026-12-16", label: "Dec 16, 2026" },
       { date: "2027-01-27", label: "Jan 27, 2027" },
+      { date: "2027-03-17", label: "Mar 17, 2027" },
     ]
     let nextMeeting = FOMC_MEETINGS.find(m => new Date(m.date).getTime() > now.getTime())
     if (!nextMeeting) {
-      nextMeeting = { date: "2026-12-16", label: "Dec 16, 2026" }
+      nextMeeting = { date: "2027-01-27", label: "Jan 27, 2027" }
     }
     const daysUntilFomc = Math.max(1, Math.round((new Date(nextMeeting.date).getTime() - now.getTime()) / (1000 * 60 * 60 * 24)))
 
-    // Dynamic FedWatch probabilities model based on FRED funds rate & VIX
-    const cutProb = vixLevel < 18 ? 74 : (vixLevel > 24 ? 45 : 62)
-    const holdProb = 100 - cutProb - 2
-    const hikeProb = 2
+    // Real bond-market spread: 2-Year Treasury minus Effective Fed Funds Rate (in basis points)
+    const rateSpreadBps = Math.round((dgs2Val - fedRateVal) * 100)
+    let cutProb: number
+    let holdProb: number
+    let hikeProb: number
+
+    if (rateSpreadBps < -15) {
+      cutProb = Math.min(88, Math.round(35 + Math.abs(rateSpreadBps) * 0.65))
+      hikeProb = 2
+      holdProb = 100 - cutProb - hikeProb
+    } else if (rateSpreadBps <= 15) {
+      holdProb = Math.round(74 - Math.abs(rateSpreadBps) * 0.8)
+      cutProb = rateSpreadBps <= 0 ? Math.max(4, Math.round((100 - holdProb) * 0.7)) : Math.max(4, Math.round((100 - holdProb) * 0.3))
+      hikeProb = 100 - holdProb - cutProb
+    } else {
+      hikeProb = Math.min(85, Math.round(30 + rateSpreadBps * 0.65))
+      cutProb = 2
+      holdProb = 100 - hikeProb - cutProb
+    }
+
+    const marketBias: FedRateExpectations["marketBias"] =
+      cutProb >= 50 ? "DOVISH" : (hikeProb >= 40 ? "HAWKISH" : "NEUTRAL")
+    const rateTrajectory: FedRateExpectations["rateTrajectory"] =
+      cutProb >= 50 ? "CUTTING" : (hikeProb >= 40 ? "HIKING" : "HOLDING")
+
+    const fedSource: "FRED" | "FALLBACK" = (dgs2Res.isLive && fedRes.isLive) ? "FRED" : "FALLBACK"
+    const spreadLabel = `${rateSpreadBps >= 0 ? "+" : ""}${rateSpreadBps} bps`
 
     const fedRate: FedRateExpectations = {
       currentRate: fedRateVal,
+      twoYearYield: dgs2Val,
+      rateSpreadBps,
       nextMeetingLabel: nextMeeting.label,
       meetingDate: nextMeeting.date,
       daysUntilMeeting: daysUntilFomc,
       cutProbability: cutProb,
       holdProbability: holdProb,
       hikeProbability: hikeProb,
-      marketBias: cutProb > 50 ? "DOVISH" : (holdProb > 60 ? "NEUTRAL" : "HAWKISH"),
-      rateTrajectory: cutProb > 50 ? "CUTTING" : "HOLDING",
-      edgeSignal: `Market pricing ${cutProb}% probability of a 25bps rate cut on ${nextMeeting.label}. Fed dovish easing backdrop structurally favors ${symbol} longs on liquidity sweeps.`,
-      source: "FRED"
+      marketBias,
+      rateTrajectory,
+      edgeSignal: rateSpreadBps < -15
+        ? `2-Year Treasury (${dgs2Val.toFixed(2)}%) trades ${Math.abs(rateSpreadBps)} bps BELOW Fed Funds (${fedRateVal.toFixed(2)}%). Bond market is pricing rate cuts ahead of ${nextMeeting.label} — supportive for ${symbol} risk bids on dips.`
+        : rateSpreadBps > 15
+          ? `2-Year Treasury (${dgs2Val.toFixed(2)}%) trades +${rateSpreadBps} bps ABOVE Fed Funds (${fedRateVal.toFixed(2)}%). Yield curve warns of hawkish Fed pressure — avoid chasing high-multiple breakouts.`
+          : `2-Year Treasury (${dgs2Val.toFixed(2)}%) sits near Fed Funds (${fedRateVal.toFixed(2)}%, spread ${spreadLabel}). Bond market expects a rate hold — liquidity/COT flows dominate over rate surprises.`,
+      methodologyNote: "Estimated from live FRED 2-Year Treasury (DGS2) minus Effective Fed Funds (FEDFUNDS) spread — a free bond-market proxy, not paid CME options FedWatch data.",
+      source: fedSource
     }
 
-    // ── Module 2: Expected Move Calculator ──
-    const upcomingEventsList = [
-      { name: "Core CPI m/m", daysUntil: 1, impact: "High" as const, time: "08:30 AM" },
-      { name: "Non-Farm Payrolls (NFP)", daysUntil: 3, impact: "High" as const, time: "08:30 AM" },
-      { name: `FOMC Rate Decision (${nextMeeting.label})`, daysUntil: daysUntilFomc, impact: "High" as const, time: "02:00 PM" },
-      { name: "Core PCE Price Index", daysUntil: 8, impact: "High" as const, time: "08:30 AM" },
-      { name: "Flash Services PMI", daysUntil: 12, impact: "Medium" as const, time: "09:45 AM" },
-    ]
+    // ── Module 2: Expected Move Calculator (Connected to Real Economic Calendar) ──
+    const allCalEvents = calRes.data || []
+    const realUpcomingCal = allCalEvents.filter(e =>
+      e.isUpcoming &&
+      (e.impact === "High" || e.impact === "Medium") &&
+      (e.country === "USD" || e.country === "ALL")
+    )
+
+    const upcomingEventsList: Array<{ name: string; eventDate: string; daysUntil: number; impact: "High" | "Medium"; time: string }> = []
+    for (const evt of realUpcomingCal.slice(0, 4)) {
+      upcomingEventsList.push({
+        name: evt.title,
+        eventDate: evt.dateStr,
+        daysUntil: Math.max(1, Math.ceil(evt.minutesUntil / 1440)),
+        impact: evt.impact === "High" ? "High" : "Medium",
+        time: evt.timeEST
+      })
+    }
+
+    const fomcAlreadyListed = upcomingEventsList.some(e =>
+      e.name.toLowerCase().includes("fomc") || e.name.toLowerCase().includes("federal funds")
+    )
+    if (!fomcAlreadyListed && daysUntilFomc <= 60) {
+      upcomingEventsList.push({
+        name: `FOMC Rate Decision (${nextMeeting.label})`,
+        eventDate: nextMeeting.date,
+        daysUntil: daysUntilFomc,
+        impact: "High",
+        time: "02:00 PM"
+      })
+    }
+
+    // Honest volatility baselines if the weekly calendar has < 2 remaining events (e.g. weekend)
+    if (upcomingEventsList.length < 2) {
+      upcomingEventsList.unshift({
+        name: "Daily Volatility Envelope (1-Day)",
+        eventDate: now.toISOString().split("T")[0],
+        daysUntil: 1,
+        impact: "Medium",
+        time: "09:30 AM"
+      })
+      upcomingEventsList.push({
+        name: "Weekly Volatility Envelope (5-Day)",
+        eventDate: new Date(Date.now() + 5 * 86400000).toISOString().split("T")[0],
+        daysUntil: 5,
+        impact: "Medium",
+        time: "Weekly"
+      })
+    }
 
     const expectedMoves: EventExpectedMove[] = upcomingEventsList.map((evt) => {
       const dte = Math.max(1, evt.daysUntil)
-      // Standard Straddle Expected Move = Price * (IV / 100) * sqrt(DTE / 252)
       const impliedVol = vixLevel * beta
-      const em = Math.round(refPrice * (impliedVol / 100) * Math.sqrt(dte / 252))
-      const halfSd = Math.round(em * 0.5)
-      const pct = Number(((em / refPrice) * 100).toFixed(2))
-      const absThresh = Math.round(em * 0.4)
-      const momThresh = Math.round(em * 1.25)
+      const rawEm = refPrice * (impliedVol / 100) * Math.sqrt(dte / 252)
+      const em = roundForSymbol(rawEm, symbol)
+      const halfSd = roundForSymbol(rawEm * 0.5, symbol)
+      const pct = Number(((rawEm / refPrice) * 100).toFixed(2))
+      const absThresh = roundForSymbol(rawEm * 0.4, symbol)
+      const momThresh = roundForSymbol(rawEm * 1.25, symbol)
 
       let edgeNote = ""
-      if (evt.name.includes("CPI")) {
-        edgeNote = `Expected 1SD straddle move: ±${em} pts. If post-news 15m candle range is < ${absThresh} pts despite high volume, institutions are absorbing the move into prior liquidity. Look for reversal toward ${refPrice}.`
-      } else if (evt.name.includes("FOMC")) {
-        edgeNote = `Expected rate release expansion: ±${em} pts. Avoid holding during the 2:00 PM statement release; wait for Chairman speech at 2:30 PM to trade the second reaction sweep.`
-      } else if (evt.name.includes("NFP")) {
-        edgeNote = `Expected employment move: ±${em} pts. First 5m spike is retail liquidity grab. If price fails to break ${refPrice - absThresh} on bad print, smart money is accumulating.`
+      const upper = evt.name.toUpperCase()
+      if (upper.includes("CPI") || upper.includes("PCE") || upper.includes("PPI")) {
+        edgeNote = `Est. straddle range: ±${em} (${pct}%). If 15m post-release range stays under ${absThresh} on heavy volume, watch for liquidity absorption back toward ${refPrice}.`
+      } else if (upper.includes("FOMC")) {
+        edgeNote = `FOMC horizon envelope: ±${em} (${pct}%). Prop rule safeguard: stay flat during 2:00 PM statement; trade only after 2:30 PM press conference sweeps settle.`
+      } else if (upper.includes("NFP") || upper.includes("PAYROLL") || upper.includes("UNEMPLOYMENT")) {
+        edgeNote = `Employment release range: ±${em} (${pct}%). Initial 5m spike often sweeps stops; break beyond ±${momThresh} signals sustained trend.`
       } else {
-        edgeNote = `Catalyst expected range: ±${em} pts. Breakout exceeding ${momThresh} pts indicates institutional trend initiation.`
+        edgeNote = `VIX-scaled envelope for ${dte}D horizon: ±${em} (${pct}%). Moves stalling below ${absThresh} favor range mean-reversion; > ${momThresh} signals expansion.`
       }
 
       return {
         eventName: evt.name,
-        eventDate: new Date(Date.now() + evt.daysUntil * 86400000).toISOString().split("T")[0],
+        eventDate: evt.eventDate,
         timeEST: evt.time,
         daysUntil: evt.daysUntil,
         referencePrice: refPrice,
@@ -937,174 +1278,268 @@ export async function getRealEdgeDataAction(
       }
     })
 
-    // ── Module 3: News Reaction Divergence Score ──
-    const divergenceEvents: NewsReactionEvent[] = [
-      {
-        eventName: "Oct Core CPI",
-        date: "2026-10-14",
-        actualPrint: "0.3% (Hot / Hawkish)",
-        expectedDirection: "DOWN",
-        actualMoveLabel: "+215 pts (Bullish Squeeze)",
-        actualMovePositive: true,
-        reactionType: "DIVERGENCE_BULLISH",
-        edgeNote: "Hawkish print failed to push below sell-side; smart money absorbed retail panic at 15m open and squeezed +215 pts."
-      },
-      {
-        eventName: "Nov Non-Farm Payrolls",
-        date: "2026-11-06",
-        actualPrint: "115K (Weak / Dovish)",
-        expectedDirection: "DOWN",
-        actualMoveLabel: "-85 pts (Controlled Rotation)",
-        actualMovePositive: false,
-        reactionType: "CONFIRMED",
-        edgeNote: "Mild dovish reaction with controlled institutional rotation into previous day value."
-      },
-      {
-        eventName: "Sep FOMC Rate Decision",
-        date: "2026-09-16",
-        actualPrint: "25bps Cut (Dovish)",
-        expectedDirection: "UP",
-        actualMoveLabel: "+340 pts (Expansion Rally)",
-        actualMovePositive: true,
-        reactionType: "CONFIRMED",
-        edgeNote: "Market gave full required move (+340 pts) on dovish rate cut confirmation, breaking buy-side stops."
-      },
-      {
-        eventName: "Oct Core PCE Index",
-        date: "2026-10-30",
-        actualPrint: "0.3% (Hot)",
-        expectedDirection: "DOWN",
-        actualMoveLabel: "+18 pts (Flat / Absorbed)",
+    // ── Module 3: Live Catalyst Playbook & Surprise Tracker (Zero Fake Events) ──
+    const upcomingRedFolders = allCalEvents.filter(e =>
+      e.isUpcoming &&
+      e.isRedFolder &&
+      (e.country === "USD" || e.country === "ALL")
+    )
+    const releasedRedFolders = allCalEvents.filter(e =>
+      !e.isUpcoming &&
+      e.isRedFolder &&
+      (e.country === "USD" || e.country === "ALL")
+    )
+
+    const buildRealCatalystRow = (evt: EconomicEvent): NewsReactionEvent => {
+      const lower = evt.title.toLowerCase()
+      const isInflation = lower.includes("cpi") || lower.includes("pce") || lower.includes("ppi")
+      const isJobs = lower.includes("payroll") || lower.includes("employment") || lower.includes("claims")
+      const isRate = lower.includes("fomc") || lower.includes("rate") || lower.includes("fed")
+
+      if (!evt.isUpcoming) {
+        const hasActual = Boolean(evt.actual && evt.actual !== "--")
+        return {
+          eventName: evt.title,
+          date: evt.dateStr,
+          actualPrint: hasActual ? `Actual: ${evt.actual} (Fcst: ${evt.forecast})` : `Fcst: ${evt.forecast} | Prev: ${evt.previous}`,
+          expectedDirection: "NEUTRAL",
+          actualMoveLabel: `Released (${evt.timeEST} EST)`,
+          actualMovePositive: true,
+          reactionType: "CONFIRMED",
+          edgeNote: hasActual
+            ? `Real print reported on ${evt.dateStr}. Compare your TradingView 15m post-news candle against Forecast (${evt.forecast}) — no live candle API connected to auto-score point move.`
+            : `Event already passed this week. Review price reaction on chart manually.`
+        }
+      }
+
+      const dte = Math.max(1, Math.ceil(evt.minutesUntil / 1440))
+      const scenarioNote = isInflation
+        ? `Hot (> ${evt.forecast}): yields spike, wait 15m flush before fading. Cool (< ${evt.forecast}): buy 5m pullback post-sweep.`
+        : isJobs
+          ? `Beat (> ${evt.forecast}): test higher yields vs growth. Miss (< ${evt.forecast}): rate-cut bid check after first 5m stop-run.`
+          : isRate
+            ? `Stay completely flat ±5m around statement; wait for Chair Q&A trend clarity.`
+            : `Compare Actual vs Forecast (${evt.forecast}) at ${evt.timeEST} EST; wait for 15m candle close to confirm real direction.`
+
+      return {
+        eventName: evt.title,
+        date: evt.dateStr,
+        actualPrint: `Fcst: ${evt.forecast} | Prev: ${evt.previous}`,
+        expectedDirection: isInflation ? "DOWN" : "NEUTRAL",
+        actualMoveLabel: `In ${dte}d @ ${evt.timeEST} EST`,
         actualMovePositive: true,
         reactionType: "ABSORPTION",
-        edgeNote: "Hot inflation failed to trigger expected 180 pt decline; institutional buy limit absorption defended session low."
-      },
-      {
-        eventName: "Oct ISM Manufacturing",
-        date: "2026-11-02",
-        actualPrint: "46.5 (Weak Contraction)",
-        expectedDirection: "DOWN",
-        actualMoveLabel: "+135 pts (V-Reversal)",
-        actualMovePositive: true,
-        reactionType: "DIVERGENCE_BULLISH",
-        edgeNote: "Growth scare faded within 30 minutes; institutional dip-buyers swept overnight lows and rallied into close."
+        edgeNote: scenarioNote
       }
-    ]
-
-    const bullishDivergences = divergenceEvents.filter(e => e.reactionType === "DIVERGENCE_BULLISH").length
-    const bearishDivergences = divergenceEvents.filter(e => e.reactionType === "DIVERGENCE_BEARISH").length
-    const absorptions = divergenceEvents.filter(e => e.reactionType === "ABSORPTION").length
-    const divergenceScore = Math.round(((bullishDivergences + absorptions * 0.5 - bearishDivergences) / divergenceEvents.length) * 100)
-
-    const divergenceEngine: DivergenceEngineResult = {
-      events: divergenceEvents,
-      score: divergenceScore,
-      bullishDivergences,
-      bearishDivergences,
-      absorptions,
-      bias: divergenceScore >= 25 ? "BULLISH" : (divergenceScore <= -25 ? "BEARISH" : "NEUTRAL"),
-      interpretation: divergenceScore >= 25 
-        ? "Institutions consistently absorb hawkish/bad news flushes. When the market rejects negative catalysts, underlying macro liquidity is structurally bullish."
-        : "Order flow reflects clean directional continuation without significant catalyst rejection.",
-      actionableEdge: "Fade news panic dips. If price fails to print lower lows 15 minutes after a negative release, enter long targeting the pre-news high."
     }
 
-    // ── Module 4: Dynamic Price Level Map ──
-    const adr = Math.round(refPrice * ((vixLevel * beta) / 100) / 16)
-    const roundNumberAbove = Math.ceil((refPrice + 50) / 500) * 500
-    const halfLevelAbove = Math.ceil((refPrice + 25) / 250) * 250
-    const roundNumberBelow = Math.floor((refPrice - 50) / 500) * 500
-    const halfLevelBelow = Math.floor((refPrice - 25) / 250) * 250
+    const catalystRows: NewsReactionEvent[] = [
+      ...upcomingRedFolders.slice(0, 4).map(buildRealCatalystRow),
+      ...releasedRedFolders.slice(-2).map(buildRealCatalystRow),
+    ]
+
+    if (catalystRows.length === 0) {
+      catalystRows.push({
+        eventName: "Clear USD Red-Folder Schedule",
+        date: now.toISOString().split("T")[0],
+        actualPrint: "No High-Impact USD Events Left",
+        expectedDirection: "NEUTRAL",
+        actualMoveLabel: "Technical Session",
+        actualMovePositive: true,
+        reactionType: "CONFIRMED",
+        edgeNote: "No high-impact USD releases queued on ForexFactory this week. Technical levels and COT institutional positioning carry primary weight."
+      })
+    }
+
+    // Real calendar risk score (technical clean week = +40, 1-2 red folders = 0, 3+ = -35)
+    const calendarRiskScore = upcomingRedFolders.length === 0 ? 40 : upcomingRedFolders.length <= 2 ? 0 : -35
+
+    const divergenceEngine: DivergenceEngineResult = {
+      events: catalystRows,
+      score: calendarRiskScore,
+      bullishDivergences: upcomingRedFolders.length,
+      bearishDivergences: releasedRedFolders.length,
+      absorptions: 0,
+      bias: calendarRiskScore > 0 ? "BULLISH" : calendarRiskScore < 0 ? "BEARISH" : "NEUTRAL",
+      interpretation: upcomingRedFolders.length > 0
+        ? `${upcomingRedFolders.length} upcoming USD Red Folder release(s) from live ForexFactory feed. Pre-plan your IF-THEN execution — post-news price point tracking is removed until live price bars are connected.`
+        : "Zero upcoming USD Red Folder events remaining on this week's live ForexFactory feed. Clean technical execution conditions without headline spike hazard.",
+      actionableEdge: upcomingRedFolders.length > 0
+        ? `Next major risk: ${upcomingRedFolders[0].title} (${upcomingRedFolders[0].dateStr} @ ${upcomingRedFolders[0].timeEST} EST). Flatten prop accounts 5 mins prior; trade only the 15m post-release structure.`
+        : "No upcoming red-folder news restrictions. Trade technical liquidity sweeps aligned with COT smart money direction."
+    }
+
+    // ── Module 4: Volatility-Projected Price Level Map ──
+    const rawAdr = refPrice * ((vixLevel * beta) / 100) / 16
+    const adr = roundForSymbol(rawAdr, symbol)
+    const steps = roundStepForSymbol(symbol)
+    const roundNumberAbove = roundForSymbol(Math.ceil((refPrice + steps.major * 0.1) / steps.major) * steps.major, symbol)
+    const halfLevelAbove = roundForSymbol(Math.ceil((refPrice + steps.minor * 0.1) / steps.minor) * steps.minor, symbol)
+    const roundNumberBelow = roundForSymbol(Math.floor((refPrice - steps.major * 0.1) / steps.major) * steps.major, symbol)
+    const halfLevelBelow = roundForSymbol(Math.floor((refPrice - steps.minor * 0.1) / steps.minor) * steps.minor, symbol)
 
     const buySidePool = {
-      low: refPrice + Math.round(adr * 0.35),
-      high: refPrice + Math.round(adr * 0.55),
-      label: `Session Buy-Side Stops (${refPrice + Math.round(adr * 0.35)} – ${refPrice + Math.round(adr * 0.55)})`
+      low: roundForSymbol(refPrice + rawAdr * 0.35, symbol),
+      high: roundForSymbol(refPrice + rawAdr * 0.55, symbol),
+      label: `Projected Upper Pool (${roundForSymbol(refPrice + rawAdr * 0.35, symbol)} – ${roundForSymbol(refPrice + rawAdr * 0.55, symbol)})`
     }
 
     const sellSidePool = {
-      low: refPrice - Math.round(adr * 0.55),
-      high: refPrice - Math.round(adr * 0.35),
-      label: `Session Sell-Side Stops (${refPrice - Math.round(adr * 0.55)} – ${refPrice - Math.round(adr * 0.35)})`
+      low: roundForSymbol(refPrice - rawAdr * 0.55, symbol),
+      high: roundForSymbol(refPrice - rawAdr * 0.35, symbol),
+      label: `Projected Lower Pool (${roundForSymbol(refPrice - rawAdr * 0.55, symbol)} – ${roundForSymbol(refPrice - rawAdr * 0.35, symbol)})`
     }
 
     const priceLevels: PriceLevelMap = {
       referencePrice: refPrice,
       symbol,
       buySidePool,
-      prevWeekHigh: refPrice + Math.round(adr * 0.95),
+      prevWeekHigh: roundForSymbol(refPrice + rawAdr * 0.95, symbol),
       roundNumberAbove,
       halfLevelAbove,
       sellSidePool,
-      prevWeekLow: refPrice - Math.round(adr * 0.95),
+      prevWeekLow: roundForSymbol(refPrice - rawAdr * 0.95, symbol),
       roundNumberBelow,
       halfLevelBelow,
       dailyAdrEstimate: adr,
-      dailyHighTarget: refPrice + Math.round(adr * 0.65),
-      dailyLowTarget: refPrice - Math.round(adr * 0.65),
+      dailyHighTarget: roundForSymbol(refPrice + rawAdr * 0.65, symbol),
+      dailyLowTarget: roundForSymbol(refPrice - rawAdr * 0.65, symbol),
       magnetZones: [
         { level: roundNumberAbove, label: `Round Number (${roundNumberAbove})`, type: "SELL" as const },
-        { level: buySidePool.high, label: `Buy-Side Stop Pool (${buySidePool.high})`, type: "SELL" as const },
+        { level: buySidePool.high, label: `Upper Vol Pool (${buySidePool.high})`, type: "SELL" as const },
         { level: refPrice, label: `Reference Anchor (${refPrice})`, type: "NEUTRAL" as const },
-        { level: sellSidePool.low, label: `Sell-Side Stop Pool (${sellSidePool.low})`, type: "BUY" as const },
+        { level: sellSidePool.low, label: `Lower Vol Pool (${sellSidePool.low})`, type: "BUY" as const },
         { level: roundNumberBelow, label: `Round Number (${roundNumberBelow})`, type: "BUY" as const },
       ].sort((a, b) => b.level - a.level)
     }
 
-    // ── Module 5: Master Confluence Score ──
-    const cotScore = 32 // Net commercial long absorption
-    const fedScore = 25 // Dovish rate cut probability
-    const emScore = 15 // Room to expand to buy-side
-    const divScore = divergenceScore // News divergence positive absorption
-    const plScore = 10 // Proximity to key support
+    // ── Module 5: Master Confluence Score (100% Live Inputs — No Hardcoded Numbers) ──
+    const clamp = (val: number, min: number, max: number) => Math.max(min, Math.min(max, Math.round(val)))
 
-    const totalConfluence = Math.min(100, Math.max(-100, Math.round(
-      (cotScore * 0.35) + 
-      (fedScore * 0.20) + 
-      (emScore * 0.15) + 
-      (divScore * 0.20) + 
-      (plScore * 0.10)
-    )))
+    // 1. COT Positioning Bias (-100 to +100) from real CFTC data
+    let cotScore = 0
+    let cotLabel = "COT data unavailable"
+    if (cotData) {
+      const rangePosScore = (cotData.cotIndex - 50) * 0.8
+      const seqDir = cotData.threeReportSequence.isBullish ? 20 : -20
+      const mom4W = cotData.yearComparison?.netMomentum4W ?? 0
+      const momScore = mom4W > 8000 ? 20 : mom4W < -8000 ? -20 : 0
+      const commNet = cotData.current.commercialNet
+      const commScore = commNet > 0 ? 25 : commNet < -60000 ? -15 : 0
+      cotScore = clamp(rangePosScore + seqDir + momScore + commScore, -95, 95)
+      cotLabel = `COT ${cotData.cotIndex}%ile • ${cotData.threeReportSequence.isBullish ? "Adding Longs" : "Adding Shorts"} (4W ${mom4W >= 0 ? "+" : ""}${mom4W.toLocaleString()})`
+    }
+
+    // 2. Treasury Spread Rate Proxy (-100 to +100) from real FRED DGS2 - FEDFUNDS
+    const fedScore = clamp(-rateSpreadBps * 0.9, -85, 85)
+
+    // 3. Volatility Regime (-100 to +100) from real FRED VIXCLS
+    const emScore = vixLevel < 15 ? 55 : vixLevel < 19 ? 30 : vixLevel < 24 ? 0 : vixLevel < 30 ? -35 : -65
+
+    // 4. Calendar Hazard Regime (-100 to +100) from real ForexFactory schedule
+    const divScore = calendarRiskScore
+
+    // 5. COT Open Interest & L/S Flow Confirmation (-100 to +100)
+    const oiRegime = cotData?.yearComparison?.oiRegimeLabel || "Balanced Flow"
+    const plScore =
+      oiRegime === "Fresh Longs Inflow" ? 65 :
+      oiRegime === "Short Covering Rally" ? 20 :
+      oiRegime === "Long Liquidation" ? -35 :
+      oiRegime === "Fresh Shorts Aggressive" ? -65 : 0
+
+    const totalConfluence = clamp(
+      (cotScore * 0.35) +
+      (fedScore * 0.20) +
+      (emScore * 0.15) +
+      (divScore * 0.20) +
+      (plScore * 0.10),
+      -100,
+      100
+    )
+
+    const confluenceLabel =
+      totalConfluence >= 50 ? "STRONG INSTITUTIONAL BID" :
+      totalConfluence >= 20 ? "MODERATE BULLISH BIAS" :
+      totalConfluence <= -50 ? "STRONG INSTITUTIONAL SELL" :
+      totalConfluence <= -20 ? "MODERATE BEARISH BIAS" :
+      "CHOPPY / NEUTRAL"
+
+    const confluenceTier: ConfluenceScore["tier"] =
+      totalConfluence >= 50 ? "STRONG_BULL" :
+      totalConfluence >= 20 ? "MILD_BULL" :
+      totalConfluence <= -50 ? "STRONG_BEAR" :
+      totalConfluence <= -20 ? "MILD_BEAR" :
+      "NEUTRAL"
 
     const confluence: ConfluenceScore = {
       score: totalConfluence,
-      label: totalConfluence >= 60 ? "STRONG INSTITUTIONAL BID" : (totalConfluence >= 20 ? "MODERATE BULLISH BIAS" : "CHOPPY / NEUTRAL"),
-      tier: totalConfluence >= 60 ? "STRONG_BULL" : (totalConfluence >= 20 ? "MILD_BULL" : "NEUTRAL"),
+      label: confluenceLabel,
+      tier: confluenceTier,
       components: {
-        cotBias: { score: cotScore, label: "Bullish Commercial Accumulation", weight: 35 },
-        fedWatch: { score: fedScore, label: `${cutProb}% Cut Probability (Dovish)`, weight: 20 },
-        expectedMove: { score: emScore, label: `±${expectedMoves[0]?.expectedMovePts || 180} pt Expected Room`, weight: 15 },
-        reactionDivergence: { score: divScore, label: `+${divScore} Bullish News Absorption`, weight: 20 },
-        priceLevel: { score: plScore, label: "Resting Above Sell-Side Liquidity", weight: 10 }
+        cotBias: { score: cotScore, label: cotLabel, weight: 35 },
+        fedWatch: { score: fedScore, label: `2Y-FedFunds ${spreadLabel} (${cutProb}% Cut Proxy)`, weight: 20 },
+        expectedMove: { score: emScore, label: `VIX ${vixLevel.toFixed(1)} • Est. ADR ±${adr}`, weight: 15 },
+        reactionDivergence: { score: divScore, label: upcomingRedFolders.length > 0 ? `${upcomingRedFolders.length} Red Folder(s) Ahead` : "Clear USD Calendar", weight: 20 },
+        priceLevel: { score: plScore, label: `${oiRegime} (4W OI Flow)`, weight: 10 }
       },
-      interpretation: "High institutional bullish alignment across COT positioning, news absorption patterns, and Fed easing trajectory.",
-      propFirmEdge: "Topstep / Apex Prop Firm Rule: High confluence (+70+) supports normal sizing (1-2 MNQ / micro contracts). Avoid entering in the first 3 minutes of news releases; enter on the 5m liquidity sweep reversal confirmation.",
-      riskWarning: "Strictly close or hedge positions before high-impact releases if your prop account is within 30% of maximum trailing drawdown."
+      interpretation: `Weighted macro score (${totalConfluence > 0 ? "+" : ""}${totalConfluence}/100) computed live from CFTC COT (${cotData?.cotIndex ?? "--"}%ile), FRED 2Y-FedFunds spread (${spreadLabel}), VIX (${vixLevel.toFixed(1)}), and ${upcomingRedFolders.length} upcoming USD Red Folder events.`,
+      propFirmEdge: totalConfluence >= 45 || totalConfluence <= -45
+        ? `Strong alignment (${totalConfluence > 0 ? "+" : ""}${totalConfluence}): standard sizing supported (1–2 Micros). Stay flat 5m around Red Folder drops.`
+        : Math.abs(totalConfluence) >= 20
+          ? `Moderate tilt (${totalConfluence > 0 ? "+" : ""}${totalConfluence}): half-size entries at liquidity pool extremes after 5m/15m confirmation.`
+          : `Neutral/mixed macro signals (${totalConfluence}): avoid directional swing holds; focus strictly on A+ intraday levels with reduced size.`,
+      riskWarning: "Strictly flatten positions 2–5 minutes before high-impact Red Folder events per Apex/Topstep news rules."
     }
 
-    // ── Module 6: Simple Playbook (Plain English Action Plan) ──
-    const buyLow = sellSidePool.low
-    const buyHigh = sellSidePool.high + Math.round(adr * 0.15)
-    const tpTarget = roundNumberAbove
-    const slLevel = sellSidePool.low - Math.round(adr * 0.25)
-    const nextEvent = expectedMoves[0]
+    // ── Module 6: Simple Playbook (Honest & Direction-Aware) ──
+    const biasTone: SimplePlaybook["biasTone"] =
+      totalConfluence >= 20 ? "BULLISH" : (totalConfluence <= -20 ? "BEARISH" : "NEUTRAL")
+    const todayBias: SimplePlaybook["todayBias"] =
+      biasTone === "BULLISH" ? "BUY DIPS ONLY" : (biasTone === "BEARISH" ? "SELL RALLIES ONLY" : "WAIT / SIT ON HANDS")
+
+    let entryZone = ""
+    let takeProfitTarget = ""
+    let stopLossArea = ""
+
+    if (biasTone === "BULLISH") {
+      entryZone = `${sellSidePool.low.toLocaleString()} – ${sellSidePool.high.toLocaleString()}`
+      const tpDiff = roundForSymbol(roundNumberAbove - refPrice, symbol)
+      takeProfitTarget = `${roundNumberAbove.toLocaleString()} (+${tpDiff})`
+      stopLossArea = `Below ${roundForSymbol(sellSidePool.low - rawAdr * 0.25, symbol).toLocaleString()}`
+    } else if (biasTone === "BEARISH") {
+      entryZone = `${buySidePool.low.toLocaleString()} – ${buySidePool.high.toLocaleString()}`
+      const tpDiff = roundForSymbol(refPrice - roundNumberBelow, symbol)
+      takeProfitTarget = `${roundNumberBelow.toLocaleString()} (-${tpDiff})`
+      stopLossArea = `Above ${roundForSymbol(buySidePool.high + rawAdr * 0.25, symbol).toLocaleString()}`
+    } else {
+      entryZone = `Edges Only: ${sellSidePool.high.toLocaleString()} or ${buySidePool.low.toLocaleString()}`
+      takeProfitTarget = `Mean-Revert to Anchor (${refPrice.toLocaleString()})`
+      stopLossArea = `Tight ±${roundForSymbol(rawAdr * 0.35, symbol)} outside swept edge`
+    }
+
+    const nextRedEvt = upcomingRedFolders[0]
+    const lsNow = cotData?.yearComparison?.lsRatioNow ?? 1
+    const oiLabel = cotData?.yearComparison?.oiRegimeLabel ?? "Balanced Flow"
+    const cotNetDisplay = cotData ? `${cotData.current.nonCommercialNet >= 0 ? "+" : ""}${cotData.current.nonCommercialNet.toLocaleString()}` : "N/A"
 
     const simplePlaybook: SimplePlaybook = {
-      todayBias: totalConfluence >= 20 ? "BUY DIPS ONLY" : (totalConfluence <= -20 ? "SELL RALLIES ONLY" : "WAIT / SIT ON HANDS"),
-      biasTone: totalConfluence >= 20 ? "BULLISH" : (totalConfluence <= -20 ? "BEARISH" : "NEUTRAL"),
-      bottomLineSummary: totalConfluence >= 20
-        ? `Smart money is buying ${symbol}. Do NOT short. Look for buying opportunities when price dips into key support.`
-        : (totalConfluence <= -20
-          ? `Sellers are in control. Do NOT buy dips. Look for short entries when price bounces into resistance.`
-          : `Market is in chop mode. No clear trend. Sit on your hands or trade half size.`),
-      entryZone: `${buyLow.toLocaleString()} – ${buyHigh.toLocaleString()}`,
-      takeProfitTarget: `${tpTarget.toLocaleString()} (+${tpTarget - refPrice} pts)`,
-      stopLossArea: `Below ${slLevel.toLocaleString()}`,
-      thisWeekOutlook: `Institutions are holding large net long positions on the weekly COT report. Their main weekly target is to test ${priceLevels.prevWeekHigh.toLocaleString()} (+${priceLevels.prevWeekHigh - refPrice} pts). Expect early-week pullbacks to be bought aggressively.`,
-      newsActionRule: nextEvent
-        ? `Upcoming ${nextEvent.eventName} (${nextEvent.timeEST} EST): Close all open trades 5 minutes before. Do NOT gamble on the release. Wait 15 minutes after news to enter on a confirmed reversal.`
-        : `No immediate red folder news today. Normal technical levels apply.`,
-      propFirmRuleToday: `Trade max 1–2 Micro contracts (MNQ). Max 2 trades per day. If you lose $250 today, shut down your platform to protect your funded account.`
+      todayBias,
+      biasTone,
+      bottomLineSummary: biasTone === "BULLISH"
+        ? `Live macro confluence is +${totalConfluence} (${oiLabel}, VIX ${vixLevel.toFixed(1)}). Favor ${symbol} long pullbacks into lower vol pool (${sellSidePool.low}–${sellSidePool.high}); avoid counter-trend shorts.`
+        : biasTone === "BEARISH"
+          ? `Live macro confluence is ${totalConfluence} (${oiLabel}, VIX ${vixLevel.toFixed(1)}). Favor ${symbol} short bounces into upper vol pool (${buySidePool.low}–${buySidePool.high}); avoid buying falling knives.`
+          : `Live macro confluence is neutral (${totalConfluence}) — COT (${cotNetDisplay} net) and macro flows are mixed. Trade range edges only with reduced size.`,
+      entryZone,
+      takeProfitTarget,
+      stopLossArea,
+      thisWeekOutlook: `Speculator COT Net sits at ${cotNetDisplay} (${lsNow.toFixed(2)}x L/S ratio, ${oiLabel}). Volatility projection spans ${priceLevels.prevWeekLow.toLocaleString()} – ${priceLevels.prevWeekHigh.toLocaleString()} around your ${refPrice.toLocaleString()} anchor.`,
+      newsActionRule: nextRedEvt
+        ? `Next Red Folder: ${nextRedEvt.title} (${nextRedEvt.dateStr} @ ${nextRedEvt.timeEST} EST). Close trades 5 mins prior and wait 15 mins post-release for clean structure.`
+        : `No USD Red Folder releases left on this week's live ForexFactory calendar. Standard session risk rules apply.`,
+      propFirmRuleToday: Math.abs(totalConfluence) >= 45
+        ? `Max 1–2 Micros (${symbol}). Cap daily loss cleanly before trailing drawdown danger.`
+        : `Mixed/Moderate score (${totalConfluence}): trade 1 Micro max and limit to 2 A+ setups today.`
     }
 
     return {

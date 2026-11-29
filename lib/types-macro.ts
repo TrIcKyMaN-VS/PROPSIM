@@ -118,6 +118,50 @@ export interface CotReleaseInfo {
   statusBadge: string
 }
 
+export interface CotHorizonSnapshot {
+  label: string // "Now" | "1 Month Ago" | "3 Months Ago" | "6 Months Ago" | "1 Year Ago"
+  date: string
+  long: number
+  short: number
+  net: number
+  commercialNet: number
+  openInterest: number
+  lsRatio: number // nonCommercialLong / max(1, nonCommercialShort)
+  longSharePct: number // long / (long + short) * 100
+  lsRatioChangePctVsNow: number // % change from this historical point to Now
+}
+
+export interface CotYearComparison {
+  horizons: CotHorizonSnapshot[]
+  lsRatioNow: number
+  lsRatio1YrAvg: number
+  lsRatio1YrHigh: number
+  lsRatio1YrLow: number
+  lsRatioPercentile: number
+  longShareNowPct: number
+  netMomentum4W: number
+  netMomentum13W: number
+  oiChange4WPct: number
+  oiChange1YrPct: number
+  oiRegimeLabel:
+    | "Fresh Longs Inflow"
+    | "Short Covering Rally"
+    | "Fresh Shorts Aggressive"
+    | "Long Liquidation"
+    | "Balanced Flow"
+  effectVerdict:
+    | "HIGH_REVERSAL_RISK"
+    | "TREND_ACCELERATION"
+    | "SQUEEZE_SETUP"
+    | "LOW_CONVICTION_CHOP"
+  effectHeadline: string
+  effectAnalysis: string
+  historicalAnalogCount: number
+  historicalAnalogAvg4WNetShift: number
+  historicalAnalogDates: string[]
+  dataWeeksCount: number
+}
+
 export interface CotReportSummary {
   symbol: MacroSymbol
   symbolName: string
@@ -142,6 +186,7 @@ export interface CotReportSummary {
     label: string
     isBullish: boolean
   }
+  yearComparison?: CotYearComparison
   releaseInfo?: CotReleaseInfo
 }
 
@@ -243,6 +288,8 @@ export const SYMBOL_VOLATILITY_BETAS: Record<MacroSymbol, number> = {
 
 export interface FedRateExpectations {
   currentRate: number
+  twoYearYield?: number
+  rateSpreadBps?: number
   nextMeetingLabel: string
   meetingDate: string
   daysUntilMeeting: number
@@ -251,6 +298,7 @@ export interface FedRateExpectations {
   hikeProbability: number
   marketBias: "DOVISH" | "NEUTRAL" | "HAWKISH"
   edgeSignal: string
+  methodologyNote?: string
   rateTrajectory: "CUTTING" | "HOLDING" | "HIKING"
   source: "FRED" | "FALLBACK"
 }
